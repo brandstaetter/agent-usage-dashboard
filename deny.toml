@@ -1,0 +1,32 @@
+# Checked in CI by cargo-deny (see .github/workflows/ci.yml).
+# Run locally with: cargo deny check
+
+[advisories]
+# cargo-deny reports "unmaintained" only for direct dependencies by default.
+# `cargo audit` additionally lists zbus_names, zvariant and zvariant_derive
+# (Linux only, via notify-rust); no fixed release exists for them.
+ignore = []
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CDLA-Permissive-2.0",
+    "MPL-2.0",
+    "BSL-1.0",
+    "0BSD",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

@@ -1,11 +1,36 @@
 use std::{
-    env,
     ffi::{OsStr, OsString},
     io::{self, Read, Write},
-    path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
+    time::{Duration, Instant},
 };
+
+/// Most bytes relayed from each of the wrapped command's output streams. A
+/// status line is a few hundred bytes; anything beyond this is discarded.
+pub const MAX_RELAY_OUTPUT_BYTES: usize = 1024 * 1024;
+/// Longest a wrapped command may run before it is stopped, so a hung
+/// formatter cannot hang the agent's status line indefinitely.
+pub const RELAY_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, Copy)]
+struct RelayLimits {
+    output_bytes: usize,
+    timeout: Duration,
+}
+
+impl Default for RelayLimits {
+    fn default() -> Self {
+        Self {
+            output_bytes: MAX_RELAY_OUTPUT_BYTES,
+            timeout: RELAY_COMMAND_TIMEOUT,
+        }
+    }
+}
 
 use thiserror::Error;
 
@@ -49,10 +74,14 @@ struct ChildOutput {
 /// child I/O itself fails. Only the bounded capture is discarded on overflow.
 /// The callback is deliberately best-effort: its declared failure cannot
 /// replace the wrapped command's stdout, stderr, or exit code.
+///
+/// The wrapped command is bounded: each output stream is relayed up to
+/// [`MAX_RELAY_OUTPUT_BYTES`], and a command still running after
+/// [`RELAY_COMMAND_TIMEOUT`] is stopped and reported with exit code 1.
 pub fn relay<R, O, E, F>(
-    mut reader: R,
-    mut stdout: O,
-    mut stderr: E,
+    reader: R,
+    stdout: O,
+    stderr: E,
     program: &OsStr,
     args: &[OsString],
     capture_limit: usize,
@@ -64,7 +93,36 @@ where
     E: Write,
     F: FnOnce(CapturedInput<'_>) -> Result<(), ()>,
 {
-    let (child, captured) = run_process(&mut reader, program, args, capture_limit)?;
+    relay_with_limits(
+        reader,
+        stdout,
+        stderr,
+        program,
+        args,
+        capture_limit,
+        RelayLimits::default(),
+        on_capture,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn relay_with_limits<R, O, E, F>(
+    mut reader: R,
+    mut stdout: O,
+    mut stderr: E,
+    program: &OsStr,
+    args: &[OsString],
+    capture_limit: usize,
+    limits: RelayLimits,
+    on_capture: F,
+) -> Result<RelayOutcome, RelayError>
+where
+    R: Read,
+    O: Write,
+    E: Write,
+    F: FnOnce(CapturedInput<'_>) -> Result<(), ()>,
+{
+    let (child, captured) = run_process(&mut reader, program, args, capture_limit, limits)?;
     complete_relay(child, captured, &mut stdout, &mut stderr, on_capture)
 }
 
@@ -98,8 +156,9 @@ fn run_process(
     program: &OsStr,
     args: &[OsString],
     capture_limit: usize,
+    limits: RelayLimits,
 ) -> Result<(ChildOutput, CaptureBuffer), RelayError> {
-    let mut child = Command::new(resolve_program(program))
+    let mut child = Command::new(crate::program_path::resolve(program))
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -112,18 +171,46 @@ fn run_process(
 
     // Drain both child output pipes concurrently so either stream can exceed
     // the platform pipe buffer without deadlocking the wrapped command.
-    let stdout_thread = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        child_stdout.read_to_end(&mut bytes).map(|_| bytes)
-    });
-    let stderr_thread = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        child_stderr.read_to_end(&mut bytes).map(|_| bytes)
-    });
+    let output_limit = limits.output_bytes;
+    let stdout_thread = thread::spawn(move || read_bounded(&mut child_stdout, output_limit));
+    let stderr_thread = thread::spawn(move || read_bounded(&mut child_stderr, output_limit));
 
-    let captured = pipe_input(reader, &mut child_stdin, capture_limit)?;
+    // The watchdog stops a command that outlives the deadline. Stopping it
+    // also breaks its stdin pipe, which unblocks a stalled input copy below.
+    let child = Arc::new(Mutex::new(child));
+    let finished = Arc::new(AtomicBool::new(false));
+    let watchdog = {
+        let child = Arc::clone(&child);
+        let finished = Arc::clone(&finished);
+        let deadline = Instant::now() + limits.timeout;
+        thread::spawn(move || {
+            while !finished.load(Ordering::SeqCst) {
+                if Instant::now() >= deadline {
+                    if let Ok(mut child) = child.lock() {
+                        let _ = child.kill();
+                    }
+                    return;
+                }
+                thread::sleep(WATCHDOG_STEP);
+            }
+        })
+    };
+
+    let piped = pipe_input(reader, &mut child_stdin, capture_limit);
     drop(child_stdin);
-    let status = child.wait().map_err(|_| RelayError::ChildIo)?;
+    let status = piped.and_then(|captured| Ok((wait_for_exit(&child)?, captured)));
+    finished.store(true, Ordering::SeqCst);
+    let _ = watchdog.join();
+    let (status, captured) = match status {
+        Ok(result) => result,
+        Err(error) => {
+            if let Ok(mut child) = child.lock() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return Err(error);
+        }
+    };
     let stdout = stdout_thread
         .join()
         .map_err(|_| RelayError::ChildIo)?
@@ -141,6 +228,40 @@ fn run_process(
         },
         captured,
     ))
+}
+
+const WATCHDOG_STEP: Duration = Duration::from_millis(20);
+const EXIT_POLL_STEP: Duration = Duration::from_millis(2);
+
+/// Polls for exit without holding the child across a blocking wait, so the
+/// watchdog can always reach it.
+fn wait_for_exit(child: &Mutex<Child>) -> Result<ExitStatus, RelayError> {
+    loop {
+        let status = child
+            .lock()
+            .map_err(|_| RelayError::ChildIo)?
+            .try_wait()
+            .map_err(|_| RelayError::ChildIo)?;
+        if let Some(status) = status {
+            return Ok(status);
+        }
+        thread::sleep(EXIT_POLL_STEP);
+    }
+}
+
+/// Reads a stream to its end, keeping at most `limit` bytes. The remainder is
+/// still drained so the writer never blocks on a full pipe.
+fn read_bounded(reader: &mut impl Read, limit: usize) -> io::Result<Vec<u8>> {
+    let mut kept = Vec::new();
+    let mut buffer = [0_u8; 16 * 1024];
+    loop {
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            return Ok(kept);
+        }
+        let room = limit.saturating_sub(kept.len()).min(count);
+        kept.extend_from_slice(&buffer[..room]);
+    }
 }
 
 fn pipe_input(
@@ -181,49 +302,9 @@ fn pipe_input(
     Ok(captured)
 }
 
-fn resolve_program(program: &OsStr) -> OsString {
-    #[cfg(windows)]
-    {
-        let path = env::var_os("PATH").unwrap_or_default();
-        let path_ext = env::var_os("PATHEXT").unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".into());
-        resolve_windows_program(program, &path, &path_ext).unwrap_or_else(|| program.to_owned())
-    }
-    #[cfg(not(windows))]
-    {
-        program.to_owned()
-    }
-}
-
-#[cfg_attr(not(windows), allow(dead_code))]
-fn resolve_windows_program(program: &OsStr, path: &OsStr, path_ext: &OsStr) -> Option<OsString> {
-    let requested = Path::new(program);
-    if requested.components().count() > 1 || requested.is_absolute() {
-        return requested.is_file().then(|| program.to_owned());
-    }
-
-    let extensions = path_ext.to_string_lossy();
-    for directory in env::split_paths(path) {
-        let base = directory.join(requested);
-        if requested.extension().is_none() {
-            for extension in extensions.split(';').filter(|value| !value.is_empty()) {
-                let mut candidate = base.as_os_str().to_owned();
-                candidate.push(extension);
-                let candidate = PathBuf::from(candidate);
-                if candidate.is_file() {
-                    return Some(candidate.into_os_string());
-                }
-            }
-        }
-        if base.is_file() {
-            return Some(base.into_os_string());
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
-    use std::{fs, process::Command, sync::OnceLock};
+    use std::{env, fs, path::PathBuf, process::Command, sync::OnceLock};
 
     use super::*;
     use tempfile::tempdir;
@@ -243,6 +324,11 @@ fn main() {
         Some("large") => {
             std::io::stdout().write_all(&vec![b'o'; 256 * 1024]).unwrap();
             std::io::stderr().write_all(&vec![b'e'; 256 * 1024]).unwrap();
+        }
+        Some("hang") => {
+            std::io::stdout().write_all(b"partial").unwrap();
+            std::io::stdout().flush().unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(600));
         }
         Some("close") => {
             std::io::stdout().write_all(b"closed").unwrap();
@@ -453,35 +539,67 @@ fn main() {
     }
 
     #[test]
-    fn windows_resolver_finds_cmd_from_bare_name_by_pathext_order() {
-        let temp = tempdir().unwrap();
-        let command = temp.path().join("npx.cmd");
-        fs::write(&command, b"fake").unwrap();
-        let found = resolve_windows_program(
-            OsStr::new("npx"),
-            temp.path().as_os_str(),
-            OsStr::new(".EXE;.cmd"),
-        );
-        assert_eq!(found.as_deref(), Some(command.as_os_str()));
+    fn output_beyond_the_limit_is_discarded_without_blocking_the_command() {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let outcome = relay_with_limits(
+            io::empty(),
+            &mut stdout,
+            &mut stderr,
+            relay_helper().as_os_str(),
+            &[OsString::from("large")],
+            0,
+            RelayLimits {
+                output_bytes: 1000,
+                timeout: Duration::from_secs(30),
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+
+        assert_eq!(outcome.exit_code, 0);
+        assert_eq!(stdout, vec![b'o'; 1000]);
+        assert_eq!(stderr, vec![b'e'; 1000]);
     }
 
     #[test]
-    fn windows_resolver_prefers_pathext_command_over_posix_shim() {
-        let temp = tempdir().unwrap();
-        let posix_shim = temp.path().join("npx");
-        let windows_command = temp.path().join("npx.cmd");
-        fs::write(&posix_shim, b"#!/bin/sh\n").unwrap();
-        fs::write(&windows_command, b"@echo off\r\n").unwrap();
+    fn hung_command_is_stopped_at_the_deadline_and_reported_as_failed() {
+        // The first launch of a freshly compiled helper can be slow (the OS
+        // may scan a new executable), so start it once before timing it and
+        // leave the deadline far above its normal start-up time.
+        let _ = Command::new(relay_helper()).arg("exit").output();
+        let started = Instant::now();
+        let mut stdout = Vec::new();
+        let mut captured_complete = false;
+        let outcome = relay_with_limits(
+            b"{}".as_slice(),
+            &mut stdout,
+            Vec::new(),
+            relay_helper().as_os_str(),
+            &[OsString::from("hang")],
+            2,
+            RelayLimits {
+                output_bytes: 1000,
+                timeout: Duration::from_secs(3),
+            },
+            |captured| {
+                captured_complete = captured == CapturedInput::Complete(b"{}");
+                Ok(())
+            },
+        )
+        .unwrap();
 
-        let found = resolve_windows_program(
-            OsStr::new("npx"),
-            temp.path().as_os_str(),
-            OsStr::new(".COM;.EXE;.BAT;.cmd"),
-        );
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert_ne!(outcome.exit_code, 0);
+        assert_eq!(stdout, b"partial");
+        assert!(captured_complete, "ingestion still sees the bounded input");
+    }
 
-        assert_eq!(
-            fs::canonicalize(found.unwrap()).unwrap(),
-            fs::canonicalize(windows_command).unwrap()
-        );
+    #[test]
+    fn bounded_reader_keeps_a_prefix_and_drains_the_rest() {
+        let mut input = [7_u8; 40_000].as_slice();
+        let kept = read_bounded(&mut input, 10).unwrap();
+        assert_eq!(kept, [7_u8; 10]);
+        assert!(input.is_empty());
     }
 }

@@ -22,11 +22,11 @@ Codex protocol lines are size-bounded. The dashboard extracts permitted quota fi
 
 ### GitHub Copilot: provider-owned runtime and account quota
 
-Each Copilot refresh starts a short-lived, version-matched provider runtime through the pinned official SDK, calls only the typed account-quota RPC, and attempts to stop the runtime. It does not create or resume a chat session, enable tools, access a workspace, or request repository contents. The dynamic quota map is independently validated per category, converted into normalized monthly limited/unlimited rows, and then discarded.
+Each Copilot refresh starts a short-lived, version-matched provider runtime through the pinned official SDK, calls the typed account-quota RPC, and attempts to stop the runtime. Only when that call fails does it also call the typed authentication-status RPC, and it reads only the signed-in yes/no flag from the answer so a signed-out CLI is reported as `not_authenticated`; the login name and host in that answer are discarded. It does not create or resume a chat session, enable tools, access a workspace, or request repository contents. The dynamic quota map is independently validated per category, converted into normalized monthly limited/unlimited rows, and then discarded.
 
 The dashboard never asks for, reads, copies, logs, or persists GitHub tokens, keychain contents, cookies, account IDs, prompts, transcripts, repositories, or raw quota payloads. It has no GitHub token argument or configuration field. Authenticate through Copilot CLI—normally by launching `copilot` and using `/login` on first use—and never place tokens in dashboard arguments, config files, or examples.
 
-GitHub's runtime may use its own keychain or inherited authentication environment and makes GitHub network requests. The dashboard neither inspects that authentication nor makes direct provider HTTP requests. The optional exact `--copilot-runtime PATH` selects a trusted compatible executable; it is not an authentication mechanism. Copilot CLI's `/usage` reports current-session statistics, while the dashboard's account-quota RPC reports monthly account allowance.
+GitHub's runtime may use its own keychain or inherited authentication environment and makes GitHub network requests. The dashboard neither inspects that authentication nor makes direct provider HTTP requests. The dashboard's own code contains no HTTP client, but the binary does link one (`reqwest`) as part of the official Copilot SDK; the dashboard never calls it. The optional exact `--copilot-runtime PATH` selects a trusted compatible executable; it is not an authentication mechanism. Copilot CLI's `/usage` reports current-session statistics, while the dashboard's account-quota RPC reports monthly account allowance.
 
 ### Claude Code: bounded status-line input
 
@@ -37,7 +37,7 @@ There are two supported local paths:
 - `ingest claude` consumes the bounded value for quota ingestion.
 - `relay claude -- PROGRAM [ARG ...]` forwards the complete original input to the configured formatter, then performs the same bounded ingestion as a best-effort side effect. If the input exceeds the cap, it is still forwarded to the formatter but is not ingested.
 
-The relay launches the formatter directly with an argument vector rather than constructing a shell command. It passes through the formatter's stdout, stderr, and exit status without storing them. Because the formatter receives the complete Claude status-line value, only wrap a local formatter you trust.
+The relay launches the formatter directly with an argument vector rather than constructing a shell command. It keeps at most 1 MiB of each of the formatter's output streams and stops a formatter that has not finished within 30 seconds, reporting that as a failed status line. It passes through the formatter's stdout, stderr, and exit status without storing them. Because the formatter receives the complete Claude status-line value, only wrap a local formatter you trust.
 
 ### Google Antigravity: bounded status-line input
 
@@ -49,13 +49,13 @@ Authentication and Google network access remain entirely under `agy` control. Th
 
 ### Mistral Vibe: read-only app-server budget read
 
-For the monthly Vibe Code subscription budget the dashboard directly spawns Vibe's own `vibe-app-server` (no shell) in the OS temporary directory and sends exactly `initialize`, `initialized`, an `ephemeral` `session/start`, and `account/read`, then closes stdin. Vibe performs the billing request with its own credentials; the dashboard never sees or handles them and makes no HTTP call. Only the account status and the budget's usage percentage, reset time, and pay-as-you-go flag are decoded; the plan name, API-key preview, identity, and the transient session id are never stored, logged, or echoed in errors.
+For the monthly Vibe Code subscription budget the dashboard directly spawns Vibe's own `vibe-app-server` (no shell) in a private `vibe-workdir` directory inside the dashboard data directory and sends exactly `initialize`, `initialized`, an `ephemeral` `session/start`, and `account/read`, then closes stdin. Vibe performs the billing request with its own credentials; the dashboard never sees or handles them and makes no HTTP call. Only the account status and the budget's usage percentage, reset time, and pay-as-you-go flag are decoded; the plan name, API-key preview, identity, and the transient session id are never stored, logged, or echoed in errors.
 
 ### Mistral Vibe: bounded hook-payload input
 
 Mistral Vibe has no status-line feature. The user configures a Vibe `post_llm` hook that runs `ingest vibe`, and Vibe supplies one JSON object on standard input after each model call. `ingest vibe` accepts at most 1 MiB, inspects only `hook_event_name`, an optional `model` alias used as the shown scope key, and `usage.total_tokens`, then discards the input. The dashboard never reads, retains, or stores Vibe session or conversation identifiers, transcript paths, working directory, prompts, responses, or any other payload field, and never opens `~/.vibe` configuration, session logs, or history files.
 
-Authentication and Mistral network access remain entirely under Vibe control. The dashboard does not read `~/.vibe/.env` or any other credential source, does not call Mistral API endpoints, and does not query Vibe's billing-derived usage gauge. Raw hook JSON exists briefly in bounded process memory before it is discarded.
+Authentication and Mistral network access remain entirely under Vibe control. The dashboard does not read `~/.vibe/.env` or any other credential source, and does not call Mistral API endpoints. The hook path never queries billing data; the separate subscription-budget read described above is the only place the monthly gauge comes from. Raw hook JSON exists briefly in bounded process memory before it is discarded.
 
 ## What is stored
 
@@ -139,7 +139,7 @@ ls -ld "$dashboard_data"
 agent-usage-dashboard --data-dir "$dashboard_data" dashboard
 ```
 
-These checks review the directory itself; also review parent-directory access, operating-system backup policy, synchronization software, and any endpoint-management rules that apply on your machine. The application creates missing directories but does not promise to replace or harden inherited platform permissions.
+These checks review the directory itself; also review parent-directory access, operating-system backup policy, synchronization software, and any endpoint-management rules that apply on your machine. On macOS and Linux the application creates its data and config directories with owner-only access (0700) and sets the database, its `-wal`/`-shm` companions, and the settings file to owner-only (0600) each time it opens them. It does not change a directory that already exists, and on Windows it relies on the inherited ACL.
 
 Use the same `--data-dir` before every command that should share this database, including `relay`, `ingest`, `history`, and the dashboard. If it is part of a Claude Code or Antigravity status-line command, place the global option before the subcommand.
 
@@ -153,9 +153,9 @@ Treat backups of the data directory as having the same sensitivity as the live d
 
 To remove local dashboard data:
 
-1. Remove or disable the Claude and Antigravity status-line integrations and stop dashboard/watch processes so the files are not recreated.
+1. Remove or disable the Claude and Antigravity status-line integrations and the Mistral Vibe `post_llm` hook, and stop dashboard/watch processes so the files are not recreated.
 2. Confirm the exact active data directory. Do not delete a broad parent directory that contains unrelated files.
-3. Delete `usage.sqlite3` and any matching `usage.sqlite3-wal` and `usage.sqlite3-shm` files, or delete the dedicated `--data-dir` if it contains nothing else.
+3. Delete `usage.sqlite3` and any matching `usage.sqlite3-wal` and `usage.sqlite3-shm` files, and the empty `vibe-workdir` directory, or delete the dedicated `--data-dir` if it contains nothing else.
 4. Delete any backups separately. Delete the dashboard config only if you also want to remove its non-secret operational settings.
 
 Ordinary file deletion is not a secure-erasure guarantee. For stronger disposal requirements, follow the operating system, encrypted-volume, backup, and device-retirement procedures appropriate to your threat model.

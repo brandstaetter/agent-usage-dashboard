@@ -838,7 +838,7 @@ fn antigravity_push_ingest_health_renders_without_polling_or_placeholder_rows() 
     assert!(!state.poll_status.contains("Poll: Antigravity"));
     let screen = rendered_at(&state, 220, 14);
     assert!(screen.contains("Antigravity parse ×1"));
-    assert!(screen.contains("Claude/Antigravity ingestion"));
+    assert!(screen.contains("Claude/Antigravity/Vibe ingestion"));
     assert!(!screen.contains("┌ Google AI · Antigravity windows"));
 }
 
@@ -863,7 +863,7 @@ fn antigravity_health_hides_unapproved_error_classes() {
 fn empty_and_error_states_are_helpful() {
     let empty = rendered(&DashboardState::default());
     assert!(empty.contains("No quota snapshots yet"));
-    assert!(empty.contains("Claude/Antigravity ingestion"));
+    assert!(empty.contains("Claude/Antigravity/Vibe ingestion"));
     let failure = rendered(&DashboardState {
         windows: Vec::new(),
         error: Some("Latest snapshots are unavailable".into()),
@@ -1136,4 +1136,294 @@ fn visible_providers_without_snapshots_show_waiting_message() {
     assert!(screen.contains("No quota snapshots yet for Claude"));
     assert!(screen.contains("Press m to show other providers"));
     assert!(!screen.contains("GitHub Copilot windows"));
+}
+
+#[test]
+fn control_c_and_control_d_quit_from_either_mode() {
+    for code in [KeyCode::Char('c'), KeyCode::Char('d')] {
+        let interrupt = Event::Key(KeyEvent::new(code, KeyModifiers::CONTROL));
+        assert!(should_quit(&interrupt));
+
+        let mut state = DashboardState::default();
+        assert_eq!(handle_event(&mut state, &interrupt), DashboardAction::Quit);
+        state.managing_providers = true;
+        assert_eq!(handle_event(&mut state, &interrupt), DashboardAction::Quit);
+
+        // Without the modifier these are ordinary, ignored keys.
+        assert!(!should_quit(&key(code)));
+        assert_eq!(
+            handle_event(&mut DashboardState::default(), &key(code)),
+            DashboardAction::Continue
+        );
+    }
+}
+
+#[test]
+fn preference_save_failure_keeps_session_and_shows_footer_notice_until_saved() {
+    let temp = tempdir().unwrap();
+    let blocked_parent = temp.path().join("not-a-directory");
+    fs::write(&blocked_parent, "blocked").unwrap();
+    let mut state = DashboardState::default();
+    handle_event(&mut state, &key(KeyCode::Char('m')));
+    handle_event(&mut state, &key(KeyCode::Char('v')));
+
+    runtime::save_preferences_or_notify(&mut state, &blocked_parent.join("config.toml"));
+
+    assert!(state.preferences_changed());
+    assert!(!state.providers[0].visible);
+    let screen = rendered(&state);
+    assert!(screen.contains("Provider preferences could not be saved"));
+    assert!(!screen.contains("not-a-directory"));
+
+    // The next key press retries; a successful save clears the notice.
+    runtime::save_preferences_or_notify(&mut state, &temp.path().join("config.toml"));
+    assert!(!state.preferences_changed());
+    assert_eq!(state.notice, None);
+    assert!(!rendered(&state).contains("could not be saved"));
+}
+
+fn five_provider_state() -> DashboardState {
+    let mut snapshots = Vec::new();
+    let mut id = 0;
+    for (provider, scopes) in [
+        (Provider::Codex, vec!["primary", "secondary"]),
+        (Provider::Claude, vec!["subscription"]),
+        (
+            Provider::GitHubCopilot,
+            vec!["chat", "completions", "premium_interactions"],
+        ),
+        (
+            Provider::GoogleAntigravity,
+            vec!["a", "b", "c", "d", "e", "f", "g"],
+        ),
+        (Provider::MistralVibe, vec!["vibe_code"]),
+    ] {
+        for scope in scopes {
+            id += 1;
+            snapshots.push(stored_with_limit(
+                id,
+                provider,
+                scope,
+                WindowKind::Monthly,
+                LimitKind::Limited,
+                42.0,
+                Some(NOW / 1_000 + 3_600),
+                NOW,
+                Quality::Fresh,
+            ));
+        }
+    }
+    DashboardState {
+        windows: project_windows(&snapshots, &AppConfig::default(), NOW),
+        poll_status: "Poll: Codex ok 12s ago · Copilot ok 1m ago · Vibe ok 2m ago | Ingest: Claude ok 3s ago · Antigravity parse ×2".into(),
+        ..DashboardState::default()
+    }
+}
+
+#[test]
+fn table_columns_are_dropped_in_order_as_the_terminal_narrows() {
+    let wide = table_columns(158);
+    assert!(wide.age && wide.state && !wide.compact_usage);
+    assert_eq!(wide.required_width(), 132);
+
+    let no_age = table_columns(131);
+    assert!(!no_age.age && no_age.state);
+
+    let no_state = table_columns(118);
+    assert!(!no_state.age && !no_state.state && !no_state.compact_usage);
+    assert_eq!(no_state.scope_width, 24);
+
+    let eighty = table_columns(78);
+    assert!(eighty.compact_usage);
+    assert_eq!(eighty.scope_width, 16);
+    assert!(eighty.required_width() <= 78);
+
+    let narrowest = table_columns(40);
+    assert_eq!(narrowest.scope_width, 12);
+    assert_eq!(narrowest.reset_min_width, 14);
+}
+
+#[test]
+fn eighty_column_terminal_keeps_usage_and_reset_readable() {
+    let lines = rendered_lines(&five_provider_state(), 80, 40);
+    let screen = lines.join("\n");
+
+    // The status header wraps into its poll and ingest groups.
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("Poll: Codex ok 12s ago"))
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("Ingest: Claude ok 3s ago"))
+    );
+    assert!(screen.contains("Antigravity parse ×2"));
+
+    // Usage and reset survive; the lower-priority columns are dropped.
+    assert!(screen.contains("42.0% used"));
+    assert!(screen.contains("Reset"));
+    assert!(screen.contains("in 1h 0m"));
+    assert!(!screen.contains("Age"));
+    assert!(!screen.contains("State"));
+    for line in &lines {
+        assert!(!line.contains("42.0% use│"), "usage is cut off: {line}");
+    }
+}
+
+#[test]
+fn panel_height_follows_row_count_and_clipped_rows_are_announced() {
+    // Tall enough: the seven-row panel shows every row and no notice.
+    let tall = rendered_at(&five_provider_state(), 160, 40);
+    assert!(!tall.contains("hidden: enlarge"));
+    for scope in ["A ", "B ", "C ", "D ", "E ", "F ", "G "] {
+        assert!(tall.contains(scope), "missing Antigravity row {scope}");
+    }
+
+    // Too short for every row: the panel says how many are hidden.
+    let short = rendered_at(&five_provider_state(), 160, 22);
+    assert!(short.contains("hidden: enlarge the terminal or press m"));
+}
+
+#[test]
+fn tiny_terminal_shows_a_size_hint_instead_of_a_broken_layout() {
+    let screen = rendered_at(&five_provider_state(), 40, 10);
+    assert!(screen.contains("Terminal too small"));
+    assert!(!screen.contains("Usage overview"));
+}
+
+#[test]
+fn help_overlay_opens_explains_health_classes_and_closes_on_any_key() {
+    let mut state = five_provider_state();
+    assert_eq!(
+        handle_event(&mut state, &key(KeyCode::Char('?'))),
+        DashboardAction::Continue
+    );
+    assert!(state.showing_help);
+    let screen = rendered_at(&state, 120, 30);
+    assert!(screen.contains(" Help "));
+    assert!(screen.contains("not_authenticated"));
+    assert!(screen.contains("doctor"));
+    assert!(screen.contains("any key closes help"));
+    assert!(!screen.contains("Codex windows"));
+
+    assert_eq!(
+        handle_event(&mut state, &key(KeyCode::Char('m'))),
+        DashboardAction::Continue
+    );
+    assert!(!state.showing_help);
+    assert!(!state.managing_providers, "the closing key is not acted on");
+    assert!(rendered_at(&state, 120, 30).contains("Codex windows"));
+}
+
+#[test]
+fn refresh_key_requests_a_refresh_only_from_the_main_view() {
+    let mut state = DashboardState::default();
+    assert_eq!(
+        handle_event(&mut state, &key(KeyCode::Char('r'))),
+        DashboardAction::Refresh
+    );
+    handle_event(&mut state, &key(KeyCode::Char('m')));
+    assert_eq!(
+        handle_event(&mut state, &key(KeyCode::Char('r'))),
+        DashboardAction::Continue
+    );
+    assert!(rendered(&DashboardState::default()).contains("r refresh | ? help"));
+
+    assert!(runtime::refresh_notice(false, false).contains("Polling is off"));
+    assert!(runtime::refresh_notice(true, true).contains("already requested"));
+    assert!(runtime::refresh_notice(true, false).contains("Refreshing"));
+}
+
+#[test]
+fn color_is_omitted_when_disabled_and_compact_usage_fits_its_column() {
+    use ratatui::style::Style;
+    assert_eq!(format::paint_when(false, Color::Red), Style::default());
+    assert_eq!(
+        format::paint_when(true, Color::Red),
+        Style::default().fg(Color::Red)
+    );
+    for percent in [0.0, 42.0, 100.0] {
+        assert!(format::format_usage_compact(percent).chars().count() <= 22);
+    }
+    assert_eq!(format::format_usage_compact(50.0), "[████░░░░] 50.0% used");
+}
+
+#[test]
+fn latest_alert_shows_how_long_ago_it_fired() {
+    let temp = tempdir().unwrap();
+    let storage = Storage::open(temp.path().join("usage.sqlite3")).unwrap();
+    assert!(
+        storage
+            .claim_alert(
+                Provider::Codex,
+                "primary",
+                WindowKind::Rolling5h,
+                "low_remaining",
+                "cycle",
+                NOW - 180_000,
+            )
+            .unwrap()
+    );
+    let state = DashboardState::load(&storage, &AppConfig::default(), NOW, polls(false, false));
+    assert_eq!(
+        state.recent_alert.as_deref(),
+        Some("Latest alert: Codex 5 hours low_remaining · 3m 0s ago")
+    );
+}
+
+#[test]
+fn stale_rows_stay_marked_when_the_state_column_is_dropped() {
+    let state = DashboardState {
+        windows: project_windows(
+            &[stored(
+                1,
+                Provider::Claude,
+                WindowKind::Rolling5h,
+                10.0,
+                Some(NOW / 1_000 + 3_600),
+                NOW - 86_400_000,
+                Quality::Fresh,
+            )],
+            &AppConfig::default(),
+            NOW,
+        ),
+        ..DashboardState::default()
+    };
+    let narrow = rendered_at(&state, 80, 14);
+    assert!(!narrow.contains("State"));
+    assert!(narrow.contains("· stale"));
+}
+
+#[test]
+fn projected_exhaustion_is_shown_beside_the_reset_for_fresh_rows_only() {
+    let reset = Some(NOW / 1_000 + 4 * 3_600);
+    let snapshot = stored(
+        7,
+        Provider::Claude,
+        WindowKind::Rolling5h,
+        60.0,
+        reset,
+        NOW,
+        Quality::Fresh,
+    );
+    let projections = std::collections::HashMap::from([(7, NOW + 90 * 60_000)]);
+    let config = AppConfig::default();
+
+    let fresh = project_windows_with(std::slice::from_ref(&snapshot), &config, NOW, &projections);
+    assert!(
+        fresh[0].reset.ends_with("· full in ~1h 30m"),
+        "{}",
+        fresh[0].reset
+    );
+
+    let without = project_windows(std::slice::from_ref(&snapshot), &config, NOW);
+    assert!(!without[0].reset.contains("full in"));
+
+    // A day later the same reading is stale and makes no claim about pace.
+    let later = NOW + 86_400_000;
+    let stale = project_windows_with(&[snapshot], &config, later, &projections);
+    assert!(stale[0].stale);
+    assert!(!stale[0].reset.contains("full in"));
 }

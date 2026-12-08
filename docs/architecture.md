@@ -283,8 +283,9 @@ credentials, browser state, histories, projects, or account identifiers.
 Vibe's monthly Vibe Code allowance (the gauge in Vibe's footer) is served by its
 local app server. The dashboard directly spawns `vibe-app-server` (overridable
 with the process-local `--vibe-app-server PATH`; never persisted) with no
-arguments, in the OS temporary directory so no project-level `.vibe`
-configuration or hooks of the dashboard's working directory apply, and speaks
+arguments, in a private `vibe-workdir` directory under the dashboard data
+directory (owner-only on Unix) so no project-level `.vibe` configuration or
+hooks of the dashboard's working directory, or of a shared temp directory, apply, and speaks
 newline-delimited JSON-RPC over stdio:
 
 1. `initialize` with dashboard `clientInfo`;
@@ -354,7 +355,7 @@ account identifiers.
 
 ### Verified SDK surface and lifecycle
 
-Pin `github-copilot-sdk = "=1.0.13"` and raise the project/CI minimum to Rust
+Pin `github-copilot-sdk = "=1.0.35"` and raise the project/CI minimum to Rust
 1.94.0. The published crate and upstream manifest both require Rust 1.94.0. The
 official Rust example calls the server-scoped typed API directly as
 `client.rpc().account().get_quota().await`; no `Session` is created and no
@@ -376,7 +377,7 @@ calls `create_session` or `resume_session`.
 ### Runtime, authentication, and privacy boundary
 
 Keep the crate's default `bundled-cli` feature. For managed child-process
-transports, version 1.0.13 embeds a version-matched `copilot-runtime` wrapper,
+transports, version 1.0.35 embeds a version-matched `copilot-runtime` wrapper,
 adjacent `runtime.node`, and required assets, verifies release hashes at build
 time, and uses stdio with Content-Length-framed JSON-RPC. Default resolution is
 an explicit `CliProgram::Path`, then `COPILOT_CLI_PATH`, then the embedded
@@ -705,8 +706,8 @@ Sources consulted (accessed 2026-09-20):
   https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli
 - GitHub, **Copilot CLI command reference** (`/usage` session metrics):
   https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference
-- GitHub, **official Rust SDK 1.0.13 documentation and crate metadata**:
-  https://docs.rs/crate/github-copilot-sdk/1.0.13
+- GitHub, **official Rust SDK 1.0.35 documentation and crate metadata**:
+  https://docs.rs/crate/github-copilot-sdk/1.0.35
 - GitHub, **official Rust SDK manifest and runtime documentation**:
   https://raw.githubusercontent.com/github/copilot-sdk/main/rust/Cargo.toml and
   https://raw.githubusercontent.com/github/copilot-sdk/main/rust/README.md

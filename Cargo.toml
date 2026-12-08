@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.94"
 description = "A local dashboard for normalized AI coding-agent quota usage"
 license = "MIT"
-repository = "https://github.com/brandstaetter/agent-user-dashboard"
+repository = "https://github.com/brandstaetter/agent-usage-dashboard"
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }

@@ -3,8 +3,11 @@ use std::{
     path::PathBuf,
     sync::{Arc, Condvar, Mutex},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+/// Longest that quitting the dashboard waits for in-flight provider requests.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 use thiserror::Error;
 
@@ -71,6 +74,7 @@ pub enum DashboardPollError {
 
 pub struct DashboardPoller {
     workers: Vec<PollWorker>,
+    shutdown_grace: Duration,
 }
 
 impl DashboardPoller {
@@ -79,6 +83,7 @@ impl DashboardPoller {
         executable: PathBuf,
         copilot_runtime: Option<PathBuf>,
         vibe_app_server: Option<PathBuf>,
+        vibe_workdir: PathBuf,
         config: AppConfig,
         toggles: PollToggles,
     ) -> Result<Self, DashboardPollError> {
@@ -87,7 +92,7 @@ impl DashboardPoller {
             .then(|| Arc::new(CodexAdapter::new(executable)));
         let vibe_probe = toggles
             .vibe
-            .then(|| Arc::new(VibeAccountAdapter::new(vibe_app_server)));
+            .then(|| Arc::new(VibeAccountAdapter::new(vibe_app_server, vibe_workdir)));
         let copilot_probe = if toggles.copilot {
             Some(Arc::new(CopilotAdapter::new(copilot_runtime).map_err(
                 |error| DashboardPollError::CopilotInitialization {
@@ -123,6 +128,7 @@ impl DashboardPoller {
     {
         let mut poller = Self {
             workers: Vec::with_capacity(3),
+            shutdown_grace: SHUTDOWN_GRACE,
         };
         if let Some(probe) = vibe_probe {
             let worker_storage = storage.clone();
@@ -172,6 +178,17 @@ impl DashboardPoller {
         Ok(poller)
     }
 
+    /// A handle that asks every enabled worker to poll immediately.
+    pub fn refresh_handle(&self) -> RefreshHandle {
+        RefreshHandle {
+            signals: self
+                .workers
+                .iter()
+                .map(|worker| worker.stop.clone())
+                .collect(),
+        }
+    }
+
     pub fn stop_and_join(mut self) -> Result<(), DashboardPollError> {
         self.stop_all();
         self.join_all()
@@ -183,9 +200,21 @@ impl DashboardPoller {
         }
     }
 
+    /// Waits briefly for workers to finish. A worker still inside a provider
+    /// request after the grace period is detached instead of holding the
+    /// user's terminal: the process is about to exit, which closes the
+    /// provider child's stdin and ends it.
     fn join_all(&mut self) -> Result<(), DashboardPollError> {
+        let deadline = Instant::now() + self.shutdown_grace;
+        while Instant::now() < deadline && self.workers.iter().any(|worker| !worker.is_finished()) {
+            thread::sleep(Duration::from_millis(10));
+        }
         let mut first_error = None;
         for worker in &mut self.workers {
+            if !worker.is_finished() {
+                worker.handle.take();
+                continue;
+            }
             if let Err(error) = worker.join()
                 && first_error.is_none()
             {
@@ -200,6 +229,20 @@ impl Drop for DashboardPoller {
     fn drop(&mut self) {
         self.stop_all();
         let _ = self.join_all();
+    }
+}
+
+/// Requests an immediate poll from the dashboard's workers. A worker that is
+/// mid-request polls once more as soon as that request finishes.
+pub struct RefreshHandle {
+    signals: Vec<Arc<StopSignal>>,
+}
+
+impl RefreshHandle {
+    pub fn request(&self) {
+        for signal in &self.signals {
+            signal.request_refresh();
+        }
     }
 }
 
@@ -230,6 +273,10 @@ impl PollWorker {
         })
     }
 
+    fn is_finished(&self) -> bool {
+        self.handle.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
     fn join(&mut self) -> Result<(), DashboardPollError> {
         self.handle.take().map_or(Ok(()), |handle| {
             handle
@@ -246,15 +293,29 @@ trait PollWait {
 }
 
 #[derive(Default)]
+struct SignalState {
+    stopped: bool,
+    refresh_requested: bool,
+}
+
+#[derive(Default)]
 struct StopSignal {
-    stopped: Mutex<bool>,
+    state: Mutex<SignalState>,
     wake: Condvar,
 }
 
 impl StopSignal {
     fn stop(&self) {
-        if let Ok(mut stopped) = self.stopped.lock() {
-            *stopped = true;
+        if let Ok(mut state) = self.state.lock() {
+            state.stopped = true;
+            self.wake.notify_all();
+        }
+    }
+
+    /// Ends the current interval wait early so the worker polls now.
+    fn request_refresh(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.refresh_requested = true;
             self.wake.notify_all();
         }
     }
@@ -262,19 +323,23 @@ impl StopSignal {
 
 impl PollWait for StopSignal {
     fn wait(&self, duration: Duration) -> bool {
-        let Ok(stopped) = self.stopped.lock() else {
+        let Ok(state) = self.state.lock() else {
             return true;
         };
-        if *stopped {
+        if state.stopped {
             return true;
         }
-        self.wake
-            .wait_timeout_while(stopped, duration, |value| !*value)
-            .map_or(true, |(value, _)| *value)
+        let Ok((mut state, _)) = self.wake.wait_timeout_while(state, duration, |state| {
+            !state.stopped && !state.refresh_requested
+        }) else {
+            return true;
+        };
+        state.refresh_requested = false;
+        state.stopped
     }
 
     fn stopped(&self) -> bool {
-        self.stopped.lock().map_or(true, |value| *value)
+        self.state.lock().map_or(true, |state| state.stopped)
     }
 }
 

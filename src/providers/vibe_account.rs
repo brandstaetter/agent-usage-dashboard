@@ -79,15 +79,29 @@ impl VibeAccountError {
 #[derive(Debug, Clone)]
 pub struct VibeAccountAdapter {
     executable: PathBuf,
+    workdir: PathBuf,
     timeout: Duration,
 }
 
 impl VibeAccountAdapter {
-    pub fn new(executable: Option<PathBuf>) -> Self {
+    /// `workdir` is the directory the app server runs in and is told to use
+    /// as its project. It is created private to the user when missing; pass a
+    /// dedicated, otherwise empty directory the dashboard owns.
+    pub fn new(executable: Option<PathBuf>, workdir: PathBuf) -> Self {
         Self {
-            executable: executable.unwrap_or_else(|| PathBuf::from(DEFAULT_APP_SERVER)),
+            executable: crate::program_path::resolve(
+                executable
+                    .unwrap_or_else(|| PathBuf::from(DEFAULT_APP_SERVER))
+                    .as_os_str(),
+            ),
+            workdir,
             timeout: Duration::from_secs(30),
         }
+    }
+
+    /// The program every refresh spawns: resolved once, at construction.
+    pub fn executable(&self) -> &Path {
+        &self.executable
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -99,13 +113,16 @@ impl VibeAccountAdapter {
         &self,
         observed_at: i64,
     ) -> Result<VibeAccountObservation, VibeAccountError> {
-        // A neutral working directory keeps project-level Vibe configuration
-        // and hooks of the dashboard's own cwd out of the read.
-        let workdir = std::env::temp_dir();
-        let mut transport = ChildTransport::spawn_with(&self.executable, &[], Some(&workdir))
+        // A dedicated private working directory keeps project-level Vibe
+        // configuration and hooks out of the read: neither the dashboard's
+        // own cwd nor a shared temporary directory, where another local user
+        // could plant project files, is ever presented to Vibe as a project.
+        crate::private_fs::create_private_dir_all(&self.workdir)
+            .map_err(|_| VibeAccountError::Spawn)?;
+        let mut transport = ChildTransport::spawn_with(&self.executable, &[], Some(&self.workdir))
             .map_err(|_| VibeAccountError::Spawn)?
             .with_shutdown_grace(SHUTDOWN_GRACE);
-        query_with_transport(&mut transport, &workdir, observed_at, self.timeout)
+        query_with_transport(&mut transport, &self.workdir, observed_at, self.timeout)
     }
 }
 

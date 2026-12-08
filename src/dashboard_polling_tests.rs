@@ -467,6 +467,44 @@ fn stop_and_join_waits_for_in_flight_runtime_and_leaves_no_orphan() {
     assert_eq!(active_runtime.load(Ordering::SeqCst), 0);
 }
 
+#[test]
+fn stop_and_join_detaches_a_request_that_outlives_the_shutdown_grace() {
+    let temp = tempdir().unwrap();
+    let storage = Storage::open(temp.path().join("usage.sqlite3")).unwrap();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let active_runtime = Arc::new(AtomicUsize::new(0));
+    let probe = Arc::new(BlockingCopilotProbe {
+        entered: entered_tx,
+        release: Mutex::new(release_rx),
+        active_runtime: active_runtime.clone(),
+    });
+    let mut poller = DashboardPoller::start_with(
+        storage,
+        None::<Arc<FakeProbe>>,
+        Some(probe),
+        None::<Arc<FakeVibeProbe>>,
+        AppConfig::default(),
+        FixedClock(1_000),
+    )
+    .unwrap();
+    poller.shutdown_grace = Duration::from_millis(50);
+    entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+    let started = std::time::Instant::now();
+    poller.stop_and_join().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(active_runtime.load(Ordering::SeqCst), 1);
+
+    // The detached worker still finishes on its own once the request returns.
+    release_tx.send(()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while active_runtime.load(Ordering::SeqCst) != 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(active_runtime.load(Ordering::SeqCst), 0);
+}
+
 struct DropTrackedCodexProbe {
     called: mpsc::Sender<()>,
     dropped: Arc<std::sync::atomic::AtomicBool>,
@@ -622,4 +660,27 @@ fn dashboard_vibe_poller_persists_budget_and_records_sanitized_failures() {
     assert_eq!(state.consecutive_failures, 1);
     assert_eq!(state.last_error_class.as_deref(), Some("unavailable"));
     assert!(storage.latest_snapshots().unwrap().is_empty());
+}
+
+#[test]
+fn refresh_request_ends_the_interval_wait_without_stopping() {
+    let signal = Arc::new(StopSignal::default());
+    let waiter = signal.clone();
+    let (done_tx, done_rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        done_tx.send(waiter.wait(Duration::from_secs(30))).unwrap();
+    });
+    std::thread::sleep(Duration::from_millis(20));
+    RefreshHandle {
+        signals: vec![signal.clone()],
+    }
+    .request();
+    assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)), Ok(false));
+    worker.join().unwrap();
+    assert!(!signal.stopped());
+
+    // The request is consumed: the next wait runs its full interval again.
+    assert!(!signal.wait(Duration::from_millis(20)));
+    signal.stop();
+    assert!(signal.wait(Duration::from_secs(30)));
 }
