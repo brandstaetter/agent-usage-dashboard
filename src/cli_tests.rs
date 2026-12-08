@@ -39,7 +39,7 @@ fn parses_commands_global_data_dir_and_custom_codex_path() {
         parsed.command,
         Some(Command::Refresh {
             provider: RefreshCommand::Codex { executable }
-        }) if executable == Path::new("tools/codex")
+        }) if executable.as_deref() == Some(Path::new("tools/codex"))
     ));
 
     let help = Cli::try_parse_from(["usage", "--help"]).unwrap_err();
@@ -1338,4 +1338,29 @@ fn vibe_refresh_persists_budget_and_sanitizes_failures() {
         .unwrap();
     assert_eq!(state.consecutive_failures, 1);
     assert_eq!(state.last_error_class.as_deref(), Some("unavailable"));
+}
+
+#[test]
+fn codex_subcommands_defer_to_the_global_executable_unless_overridden() {
+    for subcommand in ["refresh", "watch"] {
+        let cli = Cli::try_parse_from([
+            "usage",
+            "--codex-executable",
+            "tools/codex-global",
+            subcommand,
+            "codex",
+        ])
+        .unwrap();
+        assert_eq!(cli.codex_executable, PathBuf::from("tools/codex-global"));
+        let specific = match cli.command {
+            Some(Command::Refresh {
+                provider: RefreshCommand::Codex { executable },
+            })
+            | Some(Command::Watch {
+                provider: WatchCommand::Codex { executable },
+            }) => executable,
+            other => panic!("unexpected command: {other:?}"),
+        };
+        assert_eq!(specific, None);
+    }
 }

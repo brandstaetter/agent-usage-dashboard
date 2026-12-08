@@ -1,6 +1,6 @@
 use std::{io, path::PathBuf};
 
-use crossterm::event::{Event, KeyCode, KeyEventKind};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
@@ -72,6 +72,8 @@ pub struct DashboardState {
     pub providers: Vec<ProviderEntry>,
     pub selected_provider: usize,
     pub managing_providers: bool,
+    /// A sanitized, non-fatal problem shown in the footer until it clears.
+    pub notice: Option<String>,
     preferences_changed: bool,
 }
 
@@ -91,6 +93,7 @@ impl Default for DashboardState {
                 .collect(),
             selected_provider: 0,
             managing_providers: false,
+            notice: None,
             preferences_changed: false,
         }
     }
@@ -474,20 +477,23 @@ pub fn render(frame: &mut Frame<'_>, state: &DashboardState) {
             }
         }
     }
-    frame.render_widget(
-        Paragraph::new(format!(
-            "{}\n{}",
+    let status_line = match &state.notice {
+        Some(notice) => Line::styled(notice.clone(), Style::default().fg(Color::Yellow)),
+        None => Line::raw(
             state
                 .recent_alert
                 .as_deref()
-                .unwrap_or("No alerts recorded"),
-            if state.managing_providers {
-                "Up/Down or j/k select | [/] move visible | v hide/restore | m/Esc done | q quit"
-            } else {
-                "m manage providers | q / Esc quit"
-            }
-        ))
-        .style(Style::default().fg(Color::DarkGray)),
+                .unwrap_or("No alerts recorded")
+                .to_owned(),
+        ),
+    };
+    let keys_line = Line::raw(if state.managing_providers {
+        "Up/Down or j/k select | [/] move visible | v hide/restore | m/Esc done | q quit"
+    } else {
+        "m manage providers | q / Esc quit"
+    });
+    frame.render_widget(
+        Paragraph::new(vec![status_line, keys_line]).style(Style::default().fg(Color::DarkGray)),
         areas[2],
     );
 }
@@ -576,7 +582,17 @@ fn render_provider_panel(
 pub fn should_quit(event: &Event) -> bool {
     matches!(event, Event::Key(key)
         if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
-            && matches!(key.code, KeyCode::Char('q') | KeyCode::Esc))
+            && (matches!(key.code, KeyCode::Char('q') | KeyCode::Esc) || is_interrupt(key)))
+}
+
+/// Raw mode delivers Ctrl+C and Ctrl+D as key events instead of signals, so
+/// the conventional terminal interrupts must be recognized explicitly.
+fn is_interrupt(key: &KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(
+            key.code,
+            KeyCode::Char('c' | 'C') | KeyCode::Char('d' | 'D')
+        )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -592,7 +608,7 @@ pub fn handle_event(state: &mut DashboardState, event: &Event) -> DashboardActio
     if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
         return DashboardAction::Continue;
     }
-    if key.code == KeyCode::Char('q') {
+    if key.code == KeyCode::Char('q') || is_interrupt(key) {
         return DashboardAction::Quit;
     }
     if !state.managing_providers {

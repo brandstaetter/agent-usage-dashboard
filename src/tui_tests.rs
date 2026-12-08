@@ -1137,3 +1137,47 @@ fn visible_providers_without_snapshots_show_waiting_message() {
     assert!(screen.contains("Press m to show other providers"));
     assert!(!screen.contains("GitHub Copilot windows"));
 }
+
+#[test]
+fn control_c_and_control_d_quit_from_either_mode() {
+    for code in [KeyCode::Char('c'), KeyCode::Char('d')] {
+        let interrupt = Event::Key(KeyEvent::new(code, KeyModifiers::CONTROL));
+        assert!(should_quit(&interrupt));
+
+        let mut state = DashboardState::default();
+        assert_eq!(handle_event(&mut state, &interrupt), DashboardAction::Quit);
+        state.managing_providers = true;
+        assert_eq!(handle_event(&mut state, &interrupt), DashboardAction::Quit);
+
+        // Without the modifier these are ordinary, ignored keys.
+        assert!(!should_quit(&key(code)));
+        assert_eq!(
+            handle_event(&mut DashboardState::default(), &key(code)),
+            DashboardAction::Continue
+        );
+    }
+}
+
+#[test]
+fn preference_save_failure_keeps_session_and_shows_footer_notice_until_saved() {
+    let temp = tempdir().unwrap();
+    let blocked_parent = temp.path().join("not-a-directory");
+    fs::write(&blocked_parent, "blocked").unwrap();
+    let mut state = DashboardState::default();
+    handle_event(&mut state, &key(KeyCode::Char('m')));
+    handle_event(&mut state, &key(KeyCode::Char('v')));
+
+    runtime::save_preferences_or_notify(&mut state, &blocked_parent.join("config.toml"));
+
+    assert!(state.preferences_changed());
+    assert!(!state.providers[0].visible);
+    let screen = rendered(&state);
+    assert!(screen.contains("Provider preferences could not be saved"));
+    assert!(!screen.contains("not-a-directory"));
+
+    // The next key press retries; a successful save clears the notice.
+    runtime::save_preferences_or_notify(&mut state, &temp.path().join("config.toml"));
+    assert!(!state.preferences_changed());
+    assert_eq!(state.notice, None);
+    assert!(!rendered(&state).contains("could not be saved"));
+}

@@ -294,17 +294,18 @@ This live check requires your locally authenticated Codex installation. A
 successful refresh should add Codex quota rows to history and the dashboard.
 
 If `codex` is not on the dashboard process's `PATH`, use its absolute executable
-path. The one-shot command has a provider-specific `--executable` option:
-
-```text
-agent-usage-dashboard refresh codex --executable "/absolute/path/to/codex"
-```
-
-The continuously polling dashboard instead uses the global
-`--codex-executable` option:
+path. The global `--codex-executable` option applies to the dashboard,
+`refresh codex`, and `watch codex`:
 
 ```text
 agent-usage-dashboard --codex-executable "/absolute/path/to/codex" dashboard
+```
+
+`refresh codex` and `watch codex` also accept their own `--executable`, which
+takes precedence over the global option for that invocation:
+
+```text
+agent-usage-dashboard refresh codex --executable "/absolute/path/to/codex"
 ```
 
 On Windows, quote a path containing spaces, for example

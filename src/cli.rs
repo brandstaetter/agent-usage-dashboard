@@ -191,9 +191,9 @@ pub enum RelayCommand {
 pub enum RefreshCommand {
     /// Query Codex app-server once and persist its normalized rate limits.
     Codex {
-        /// Codex executable name or path.
-        #[arg(long, default_value = "codex", value_name = "PATH")]
-        executable: PathBuf,
+        /// Codex executable name or path; the global `--codex-executable` when omitted.
+        #[arg(long, value_name = "PATH")]
+        executable: Option<PathBuf>,
     },
     /// Query GitHub Copilot account quota once and persist normalized windows.
     Copilot,
@@ -205,9 +205,9 @@ pub enum RefreshCommand {
 pub enum WatchCommand {
     /// Continuously poll Codex app-server at the configured bounded interval.
     Codex {
-        /// Codex executable name or path.
-        #[arg(long, default_value = "codex", value_name = "PATH")]
-        executable: PathBuf,
+        /// Codex executable name or path; the global `--codex-executable` when omitted.
+        #[arg(long, value_name = "PATH")]
+        executable: Option<PathBuf>,
     },
     /// Continuously poll GitHub Copilot account quota at the configured bounded interval.
     Copilot,
@@ -392,7 +392,7 @@ pub fn run(cli: Cli) -> Result<(), CliError> {
             provider: RefreshCommand::Codex { executable },
         } => {
             let storage = Storage::open(paths.database_path())?;
-            let probe = CodexAdapter::new(executable);
+            let probe = CodexAdapter::new(executable.unwrap_or(codex_executable));
             let now = now_millis()?;
             let bell = io::stdout().is_terminal();
             let mut output = io::stdout().lock();
@@ -422,7 +422,11 @@ pub fn run(cli: Cli) -> Result<(), CliError> {
         }
         Command::Watch {
             provider: WatchCommand::Codex { executable },
-        } => watch::run_codex(storage_at(&paths)?, executable, config),
+        } => watch::run_codex(
+            storage_at(&paths)?,
+            executable.unwrap_or(codex_executable),
+            config,
+        ),
         Command::Watch {
             provider: WatchCommand::Copilot,
         } => watch::run_copilot(storage_at(&paths)?, copilot_runtime, config),

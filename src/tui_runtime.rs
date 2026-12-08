@@ -45,7 +45,7 @@ fn run_loop(
         terminal.draw(|frame| render(frame, &state))?;
         if event::poll(Duration::from_millis(250))? {
             let action = handle_event(&mut state, &event::read()?);
-            persist_provider_preferences(&mut state, config_path)?;
+            save_preferences_or_notify(&mut state, config_path);
             if action == DashboardAction::Quit {
                 return Ok(());
             }
@@ -58,6 +58,23 @@ fn run_loop(
             state.recent_alert = refreshed.recent_alert;
             last_load = Instant::now();
         }
+    }
+}
+
+pub(super) const PREFERENCES_SAVE_NOTICE: &str =
+    "Provider preferences could not be saved; changes apply to this session only.";
+
+/// A failed save must not end the session: the change stays in effect on
+/// screen, stays dirty so the next key press retries, and is reported in the
+/// footer until a save succeeds.
+pub(super) fn save_preferences_or_notify(state: &mut DashboardState, config_path: &Path) {
+    match persist_provider_preferences(state, config_path) {
+        Ok(()) => {
+            if !state.preferences_changed() {
+                state.notice = None;
+            }
+        }
+        Err(_) => state.notice = Some(PREFERENCES_SAVE_NOTICE.into()),
     }
 }
 

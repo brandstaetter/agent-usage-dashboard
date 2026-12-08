@@ -33,7 +33,7 @@ agent-usage-dashboard
 
 Cargo installs into its effective binary root. If the command is not found, add the exact directory printed by `cargo install` to your user `PATH`, then restart the terminal and any already-running agent process. The [installation and agent setup guide](docs/installation-and-agent-setup.md) provides executable Windows, macOS, and Linux PATH steps plus complete provider setup and verification.
 
-The default dashboard independently polls authenticated Codex and Copilot runtimes. Verify them with `agent-usage-dashboard refresh codex` and `agent-usage-dashboard refresh copilot`, then run `agent-usage-dashboard history --limit 10`. Use `--codex-executable` only when Codex is not on the inherited `PATH`. The exact global `--copilot-runtime PATH` override is for advanced compatibility diagnostics; normal Copilot operation uses the bundled runtime.
+The default dashboard independently polls authenticated Codex and Copilot runtimes. Verify them with `agent-usage-dashboard refresh codex` and `agent-usage-dashboard refresh copilot`, then run `agent-usage-dashboard history --limit 10`. Use `--codex-executable` only when Codex is not on the inherited `PATH`; it applies to the dashboard, `refresh codex`, and `watch codex` alike, and a subcommand's own `--executable` takes precedence. The exact global `--copilot-runtime PATH` override is for advanced compatibility diagnostics; normal Copilot operation uses the bundled runtime.
 
 ## Commands
 
