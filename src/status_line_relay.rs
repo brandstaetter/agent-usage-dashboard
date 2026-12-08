@@ -564,6 +564,10 @@ fn main() {
 
     #[test]
     fn hung_command_is_stopped_at_the_deadline_and_reported_as_failed() {
+        // The first launch of a freshly compiled helper can be slow (the OS
+        // may scan a new executable), so start it once before timing it and
+        // leave the deadline far above its normal start-up time.
+        let _ = Command::new(relay_helper()).arg("exit").output();
         let started = Instant::now();
         let mut stdout = Vec::new();
         let mut captured_complete = false;
@@ -576,7 +580,7 @@ fn main() {
             2,
             RelayLimits {
                 output_bytes: 1000,
-                timeout: Duration::from_millis(300),
+                timeout: Duration::from_secs(3),
             },
             |captured| {
                 captured_complete = captured == CapturedInput::Complete(b"{}");
