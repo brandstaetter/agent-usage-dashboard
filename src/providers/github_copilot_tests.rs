@@ -454,3 +454,19 @@ fn adapter_runtime_can_spawn_the_copilot_child_process() {
 
     assert_eq!(observation.snapshots.len(), 1);
 }
+
+#[test]
+fn category_keys_outside_the_ascii_identifier_allow_list_are_rejected() {
+    let quotas = BTreeMap::from([
+        ("premium_interactions".into(), quota(300, 40.0)),
+        ("chat\u{202e}evil".into(), quota(300, 40.0)),
+        ("zero\u{200b}width".into(), quota(300, 40.0)),
+        ("has space".into(), quota(300, 40.0)),
+        (String::new(), quota(300, 40.0)),
+        ("k".repeat(65), quota(300, 40.0)),
+    ]);
+    let observation = normalize_quota_map(quotas, 1_700_000_000_000);
+    assert_eq!(observation.snapshots.len(), 1);
+    assert_eq!(observation.snapshots[0].scope_key, "premium_interactions");
+    assert_eq!(observation.rejected_windows, 5);
+}

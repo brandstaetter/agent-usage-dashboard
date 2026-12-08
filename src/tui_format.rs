@@ -1,4 +1,6 @@
-use ratatui::style::Color;
+use std::sync::OnceLock;
+
+use ratatui::style::{Color, Style};
 
 use crate::domain::{Provider, WindowKind};
 
@@ -46,6 +48,37 @@ pub(super) fn format_usage(used_percent: f64) -> String {
         used_percent,
         (100.0 - used_percent).clamp(0.0, 100.0)
     )
+}
+
+/// A shorter bar for narrow terminals: at most 22 columns.
+pub(super) fn format_usage_compact(used_percent: f64) -> String {
+    const WIDTH: usize = 8;
+    let clamped = used_percent.clamp(0.0, 100.0);
+    let filled = ((clamped / 100.0) * WIDTH as f64).round() as usize;
+    format!(
+        "[{}{}] {:.1}% used",
+        "█".repeat(filled),
+        "░".repeat(WIDTH - filled),
+        used_percent
+    )
+}
+
+/// Foreground styling that honors the `NO_COLOR` convention
+/// (<https://no-color.org>): any non-empty value disables color, and state
+/// stays readable through the text markers and the bar itself.
+pub(super) fn paint(color: Color) -> Style {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    let enabled =
+        *ENABLED.get_or_init(|| std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty()));
+    paint_when(enabled, color)
+}
+
+pub(super) fn paint_when(enabled: bool, color: Color) -> Style {
+    if enabled {
+        Style::default().fg(color)
+    } else {
+        Style::default()
+    }
 }
 
 pub(super) fn usage_color(used_percent: f64) -> Color {

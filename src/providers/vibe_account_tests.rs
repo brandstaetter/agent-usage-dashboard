@@ -206,6 +206,9 @@ fn rpc_errors_and_timeouts_are_sanitized() {
 
 #[test]
 fn missing_executable_is_a_spawn_error() {
-    let adapter = VibeAccountAdapter::new(Some("definitely-not-a-vibe-app-server-binary".into()));
+    let adapter = VibeAccountAdapter::new(
+        Some("definitely-not-a-vibe-app-server-binary".into()),
+        tempfile::tempdir().unwrap().path().join("vibe-workdir"),
+    );
     assert_eq!(adapter.read_budget(NOW), Err(VibeAccountError::Spawn));
 }

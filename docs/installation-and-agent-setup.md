@@ -257,7 +257,9 @@ Copilot failures expose only stable classes and retain the last good snapshot:
 - `spawn`: the selected or bundled runtime could not start;
 - `timeout`: bounded startup, quota, or shutdown work exceeded its deadline;
 - `not_authenticated`: authenticate using Copilot CLI and `/login`;
-- `not_entitled`: confirm the subscription and organization policy;
+- `not_entitled`: reserved; not currently produced, because the SDK does not
+  report missing entitlement separately (it appears as `rpc`). If `rpc`
+  persists while signed in, confirm the subscription and organization policy;
 - `protocol` or `rpc`: the runtime and pinned SDK may be incompatible or the
   provider service may be unavailable; retry with the bundled runtime first;
 - `storage`: the local SQLite operation failed; check the selected data directory.

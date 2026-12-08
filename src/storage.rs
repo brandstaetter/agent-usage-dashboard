@@ -1,5 +1,4 @@
 use std::{
-    fs,
     path::{Path, PathBuf},
     str::FromStr,
     sync::Arc,
@@ -10,7 +9,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::domain::{Provider, QuotaSnapshot, QuotaSnapshotInput, ValidationError, WindowKind};
+use crate::{
+    domain::{Provider, QuotaSnapshot, QuotaSnapshotInput, ValidationError, WindowKind},
+    private_fs,
+};
 
 const SCHEMA_VERSION: i64 = 4;
 const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -36,7 +38,7 @@ impl Storage {
         if let Some(parent) = database_path.parent()
             && !parent.as_os_str().is_empty()
         {
-            fs::create_dir_all(parent)?;
+            private_fs::create_private_dir_all(parent)?;
         }
 
         let storage = Self {
@@ -45,11 +47,25 @@ impl Storage {
         };
         let mut connection = storage.connect()?;
         migrate(&mut connection)?;
+        drop(connection);
+        storage.restrict_database_files();
         Ok(storage)
     }
 
     pub fn database_path(&self) -> &Path {
         self.database_path.as_ref()
+    }
+
+    /// Usage history is personal operational data: keep the database and its
+    /// WAL companions readable by the current user only. SQLite gives newly
+    /// created companion files the main file's mode.
+    fn restrict_database_files(&self) {
+        private_fs::restrict_file(self.database_path());
+        for suffix in ["-wal", "-shm"] {
+            let mut companion = self.database_path().as_os_str().to_owned();
+            companion.push(suffix);
+            private_fs::restrict_file(Path::new(&companion));
+        }
     }
 
     pub fn insert_snapshots(&self, snapshots: &[QuotaSnapshot]) -> Result<usize, StorageError> {
@@ -146,6 +162,35 @@ impl Storage {
         raws.into_iter().map(RawSnapshot::validate).collect()
     }
 
+    /// The oldest snapshot of every window observed at or after `since_millis`.
+    pub fn earliest_snapshots_since(
+        &self,
+        since_millis: i64,
+    ) -> Result<Vec<StoredSnapshot>, StorageError> {
+        let connection = self.connect()?;
+        let mut statement = connection.prepare(
+            "SELECT s.id, s.provider, s.scope_key, s.window_kind, s.limit_kind,
+                    s.window_duration_seconds, s.used_percent, s.resets_at,
+                    s.observed_at, s.availability, s.source_version,
+                    s.quality, s.source_sequence
+             FROM snapshots s
+             WHERE s.observed_at >= ?1 AND NOT EXISTS (
+                 SELECT 1 FROM snapshots older
+                 WHERE older.provider = s.provider
+                   AND older.scope_key = s.scope_key
+                   AND older.window_kind = s.window_kind
+                   AND older.observed_at >= ?1
+                   AND (older.observed_at < s.observed_at OR
+                        (older.observed_at = s.observed_at AND older.id < s.id))
+             )
+             ORDER BY s.provider, s.scope_key, s.window_kind",
+        )?;
+        let raws = statement
+            .query_map([since_millis], RawSnapshot::from_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        raws.into_iter().map(RawSnapshot::validate).collect()
+    }
+
     pub fn previous_snapshot_before(
         &self,
         provider: Provider,
@@ -183,34 +228,63 @@ impl Storage {
         limit: usize,
     ) -> Result<Vec<StoredSnapshot>, StorageError> {
         self.query_history(
-            "WHERE provider = ?1 AND scope_key = ?2 AND window_kind = ?3",
-            params![provider.as_str(), scope_key, window_kind.as_str()],
+            HistoryFilter::Window,
+            &[&provider.as_str(), &scope_key, &window_kind.as_str()],
             limit,
         )
     }
 
     pub fn recent_history(&self, limit: usize) -> Result<Vec<StoredSnapshot>, StorageError> {
-        self.query_history("", [], limit)
+        self.query_history(HistoryFilter::All, &[], limit)
     }
 
-    fn query_history<P: rusqlite::Params>(
+    /// Newest-first history restricted to one provider.
+    pub fn recent_provider_history(
         &self,
-        filter: &str,
-        params: P,
+        provider: Provider,
+        limit: usize,
+    ) -> Result<Vec<StoredSnapshot>, StorageError> {
+        self.query_history(HistoryFilter::Provider, &[&provider.as_str()], limit)
+    }
+
+    /// Every statement is a fixed string; filter values and the limit are bound.
+    fn query_history(
+        &self,
+        filter: HistoryFilter,
+        filter_params: &[&dyn rusqlite::ToSql],
         limit: usize,
     ) -> Result<Vec<StoredSnapshot>, StorageError> {
         validate_history_limit(limit)?;
         let connection = self.connect()?;
-        let sql = format!(
-            "SELECT id, provider, scope_key, window_kind, limit_kind, window_duration_seconds,
-                    used_percent, resets_at, observed_at, availability,
-                    source_version, quality, source_sequence
-             FROM snapshots {filter}
-             ORDER BY observed_at DESC, id DESC LIMIT {limit}"
-        );
-        let mut statement = connection.prepare(&sql)?;
+        let sql = match filter {
+            HistoryFilter::All => {
+                "SELECT id, provider, scope_key, window_kind, limit_kind, window_duration_seconds,
+                        used_percent, resets_at, observed_at, availability,
+                        source_version, quality, source_sequence
+                 FROM snapshots
+                 ORDER BY observed_at DESC, id DESC LIMIT ?1"
+            }
+            HistoryFilter::Provider => {
+                "SELECT id, provider, scope_key, window_kind, limit_kind, window_duration_seconds,
+                        used_percent, resets_at, observed_at, availability,
+                        source_version, quality, source_sequence
+                 FROM snapshots WHERE provider = ?1
+                 ORDER BY observed_at DESC, id DESC LIMIT ?2"
+            }
+            HistoryFilter::Window => {
+                "SELECT id, provider, scope_key, window_kind, limit_kind, window_duration_seconds,
+                        used_percent, resets_at, observed_at, availability,
+                        source_version, quality, source_sequence
+                 FROM snapshots WHERE provider = ?1 AND scope_key = ?2 AND window_kind = ?3
+                 ORDER BY observed_at DESC, id DESC LIMIT ?4"
+            }
+        };
+        let limit = limit as i64;
+        let mut bound: Vec<&dyn rusqlite::ToSql> = filter_params.to_vec();
+        bound.push(&limit);
+        let mut statement = connection.prepare(sql)?;
         let raws = statement
-            .query_map(params, RawSnapshot::from_row)?
+            .query_map(bound.as_slice(), RawSnapshot::from_row)?
             .collect::<Result<Vec<_>, _>>()?;
         raws.into_iter().map(RawSnapshot::validate).collect()
     }
@@ -376,6 +450,13 @@ impl Storage {
         )?;
         Ok(connection)
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum HistoryFilter {
+    All,
+    Provider,
+    Window,
 }
 
 #[derive(Debug, Clone, PartialEq)]

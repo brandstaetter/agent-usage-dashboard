@@ -8,7 +8,7 @@ A local terminal dashboard for Codex, Claude Code, GitHub Copilot, Google Antigr
 
 Privacy is a design boundary. The dashboard itself neither asks for nor intentionally reads provider credential values. It has no credential flags or configuration fields and does not open provider authentication/configuration files, keychains, or browser storage. It does not log or persist passwords, API keys, OAuth/access/refresh tokens, or cookies. Codex and Copilot authentication stay inside provider-owned local runtimes; those trusted child processes may use their own keychains or inherited authentication environment.
 
-Claude Code and Antigravity can each supply one bounded status-line JSON value. The dashboard temporarily parses that value only to extract permit-listed quota fields, discards unrelated fields, and persists only normalized quota data to SQLite. It does not persist account identifiers, prompts, transcripts, repositories, or raw quota payloads. There is no cloud service, direct provider HTTP client, or listening ingestion server. See [Credential safety and local privacy](docs/credential-safety.md) for the complete data boundary and residual risks.
+Claude Code and Antigravity can each supply one bounded status-line JSON value. The dashboard temporarily parses that value only to extract permit-listed quota fields, discards unrelated fields, and persists only normalized quota data to SQLite. It does not persist account identifiers, prompts, transcripts, repositories, or raw quota payloads. There is no cloud service, no provider HTTP request made by the dashboard's own code, and no listening ingestion server. See [Credential safety and local privacy](docs/credential-safety.md) for the complete data boundary and residual risks.
 
 ## Quick start
 
@@ -49,9 +49,14 @@ agent-usage-dashboard refresh copilot
 agent-usage-dashboard refresh vibe
 agent-usage-dashboard watch codex [--executable PATH]
 agent-usage-dashboard watch copilot
-agent-usage-dashboard history [--limit 50]
+agent-usage-dashboard watch vibe
+agent-usage-dashboard status [--json]
+agent-usage-dashboard history [--limit 50] [--provider NAME] [--json]
+agent-usage-dashboard doctor
 agent-usage-dashboard config show
 agent-usage-dashboard config save
+agent-usage-dashboard config path
+agent-usage-dashboard config reset
 ```
 
 With no subcommand, the dashboard opens and starts independent bounded Codex, Copilot, and Mistral Vibe workers (60, 300, and 300 seconds by default). Use `--no-codex-poll`, `--no-copilot-poll`, or `--no-vibe-poll` to disable a worker; use all three for a fully offline dashboard. Each `refresh` command performs one read-only refresh, and each `watch` command is its non-TUI continuous form.
@@ -67,7 +72,11 @@ Copilot-specific controls are `--copilot-refresh-seconds N` (60–3600, default 
 - `[` and `]` move the selected visible provider earlier or later among the visible panels.
 - `v` hides or restores the selected provider.
 - `Esc` or `m` closes provider management. Outside provider management, `Esc` exits the dashboard.
-- `q` exits from either mode.
+- `q` or `Ctrl+C` exits from either mode.
+- `r` asks the polled providers (Codex, Copilot, Vibe) to refresh now, at most once every 5 seconds.
+- `?` or `h` shows the key list; any key closes it.
+
+The table drops columns as the terminal narrows (down to about 50 columns) and says in a panel's title when rows do not fit. A limited window that has been filling steadily over the last hour shows `full in ~X` next to its reset time; this is a straight-line estimate, not a provider figure. Set `NO_COLOR` to turn colors off.
 
 Order and visibility are local presentation preferences saved in the dashboard config and restored on later launches. Hidden providers remain in the management list at their saved relative positions. If every provider is hidden, the dashboard shows a recovery message; press `m`, select a provider, and press `v` to restore it.
 
@@ -152,7 +161,7 @@ The ingest command parses each payload the same bounded way as the other push pr
 
 Low-remaining, reset-soon, and observed-reset alerts are deduplicated per finite quota cycle. Unlimited Copilot categories never emit low-remaining or reset-soon alerts. Terminal/TUI alerting is the default. Native desktop notifications are best-effort and opt-in with `--native-notifications` or a saved `native_notifications = true`; unsupported or headless systems continue locally.
 
-`history --limit N` prints normalized snapshots and alert identities newest-first (1–500). Default retention is 30 days and pruning follows successful observations. `--data-dir DIR` places `usage.sqlite3` in an exact portable directory. Otherwise, config and data use the OS application directories selected by the Rust `directories` crate:
+`history --limit N` prints normalized snapshots and alert identities newest-first (1–500); `--provider codex|claude|copilot|antigravity|vibe` narrows it and `--json` prints one JSON document. `status` prints the latest window per provider with its health once, without polling, and also accepts `--json`. Default retention is 30 days and pruning follows successful observations. `--data-dir DIR` places `usage.sqlite3` in an exact portable directory. Otherwise, config and data use the OS application directories selected by the Rust `directories` crate:
 
 - Windows: per-user roaming config and local app-data.
 - macOS: per-user Application Support locations.
@@ -162,9 +171,11 @@ The precise resolved default varies by OS; `--config-file` and `--data-dir` are 
 
 ## Troubleshooting
 
+Start with `agent-usage-dashboard doctor`. It prints the settings and data paths in use, whether the settings file is accepted, which provider programs were found, and each provider's last health with a suggested next step. It starts no provider program and creates no files.
+
 - **No Codex rows:** confirm `codex --version`, its local login, and `agent-usage-dashboard refresh codex`. Use `--codex-executable /absolute/path/to/codex` if it is not on `PATH`. Provider errors retain the last good snapshot.
 - **No Claude rows:** exercise Claude Code at least once, confirm its version/account emits `rate_limits`, verify the status-line command using the setup guide's PATH or absolute-path form, and confirm the status-line command and dashboard use the same `--data-dir`. Claude cannot be independently polled and becomes stale when Claude is idle.
-- **No Copilot rows:** confirm `copilot --version`, launch `copilot` and complete `/login`, and confirm your organization permits Copilot CLI. Then run `agent-usage-dashboard refresh copilot`. The stable health/error classes are `spawn`, `timeout`, `not_authenticated`, `not_entitled`, `protocol`, `rpc`, and `storage`; they intentionally omit provider error bodies. Use an exact `--copilot-runtime PATH` only when diagnosing a known compatible runtime.
+- **No Copilot rows:** confirm `copilot --version`, launch `copilot` and complete `/login`, and confirm your organization permits Copilot CLI. Then run `agent-usage-dashboard refresh copilot`. The stable health/error classes are `spawn`, `timeout`, `not_authenticated`, `protocol`, `rpc`, and `storage`; they intentionally omit provider error bodies. `not_authenticated` is reported when the quota call fails and Copilot says it is signed out. A `not_entitled` class is reserved but not currently produced, because the SDK does not report missing entitlement separately; it shows up as `rpc`. Use an exact `--copilot-runtime PATH` only when diagnosing a known compatible runtime.
 - **No Antigravity rows:** confirm `agy --version`, restart Antigravity after a `PATH` change, and use the dashboard's absolute executable path if necessary. Run `/usage`, then wait for the next status-line update. Confirm the status line and dashboard use the same `--data-dir`.
 - **Antigravity reports `oversize` or `parse`:** the dashboard rejected input over 1 MiB or a malformed/wrong-product quota document. It never stores the raw error body. An invalid bucket can be skipped while valid siblings persist; missing or relative-only reset data is shown as partial.
 - **Antigravity reports `wrapped_command`:** the trusted formatter failed or exited unsuccessfully. Run it directly, verify its path and arguments, and remember that formatter output/exit remains authoritative even when local ingestion fails.
@@ -176,7 +187,8 @@ The precise resolved default varies by OS; `--config-file` and `--data-dir` are 
 - **Stale or expired row:** this is intentional; elapsed wall time never claims a quota reset. A fresh provider observation is required.
 - **Database lock/permissions:** choose a user-writable `--data-dir`. Claude ingestion uses a short busy timeout so status-line rendering is not held indefinitely.
 - **No native popup:** opt in explicitly and check the desktop notification service. Terminal/TUI alerts remain available.
-- **Config rejected:** unknown keys and out-of-range values fail closed. Compare the file with `config show` output.
+- **Config rejected:** unknown keys and out-of-range values fail closed. The error names the file, the line, and for an unknown or missing key the key itself. `config path` prints the file location and `config reset` replaces the file with defaults after copying the old one to `config.toml.bak`. While the file is rejected, Claude, Antigravity, and Vibe ingestion record the health class `config` instead of failing silently.
+- **Claude health shows `parse`, `oversize`, or `storage`:** the status-line input was rejected or could not be saved; the class is now recorded and shown in the Claude panel like for the other push providers.
 
 ## Verification
 
@@ -184,10 +196,12 @@ Local automated gates:
 
 ```sh
 cargo fmt --check
-cargo test
-cargo build --release
-cargo check
-cargo clippy --all-targets -- -D warnings
+cargo test --locked
+cargo build --release --locked
+cargo check --locked
+cargo clippy --all-targets --locked -- -D warnings
+cargo audit
+cargo deny check
 cargo run -- --help
 cargo run -- ingest antigravity --help
 cargo run -- ingest vibe --help

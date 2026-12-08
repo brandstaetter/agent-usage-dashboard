@@ -93,10 +93,15 @@ pub struct CodexAdapter {
 impl CodexAdapter {
     pub fn new(executable: impl AsRef<Path>) -> Self {
         Self {
-            executable: executable.as_ref().to_path_buf(),
+            executable: crate::program_path::resolve(executable.as_ref().as_os_str()),
             timeout: Duration::from_secs(10),
             source_version: None,
         }
+    }
+
+    /// The program every refresh spawns: resolved once, at construction.
+    pub fn executable(&self) -> &Path {
+        &self.executable
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {

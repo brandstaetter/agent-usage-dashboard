@@ -2,19 +2,54 @@ use std::io::Write;
 
 use super::CliError;
 use crate::{
-    domain::{LimitKind, WindowKind},
+    domain::{LimitKind, Provider, WindowKind},
     storage::Storage,
     time_format::{format_age_millis, format_snapshot_reset},
 };
 
+#[cfg(test)]
 pub(super) fn write(
     storage: &Storage,
     mut writer: impl Write,
     limit: usize,
     reference_millis: i64,
 ) -> Result<(), CliError> {
+    write_filtered(storage, &mut writer, limit, reference_millis, None, false)
+}
+
+pub(super) fn write_filtered(
+    storage: &Storage,
+    mut writer: impl Write,
+    limit: usize,
+    reference_millis: i64,
+    provider: Option<Provider>,
+    as_json: bool,
+) -> Result<(), CliError> {
+    let snapshots = match provider {
+        Some(provider) => storage.recent_provider_history(provider, limit)?,
+        None => storage.recent_history(limit)?,
+    };
+    let alerts: Vec<_> = storage
+        .recent_alerts(limit)?
+        .into_iter()
+        .filter(|alert| provider.is_none_or(|provider| alert.provider == provider))
+        .collect();
+    if as_json {
+        let document = serde_json::json!({
+            "snapshots": snapshots.iter().map(super::status::snapshot_json).collect::<Vec<_>>(),
+            "alerts": alerts.iter().map(|alert| serde_json::json!({
+                "provider": alert.provider.as_str(),
+                "scope_key": alert.scope_key,
+                "window_kind": alert.window_kind.as_str(),
+                "alert_kind": alert.alert_kind,
+                "fired_at_ms": alert.fired_at,
+            })).collect::<Vec<_>>(),
+        });
+        writeln!(writer, "{document:#}")?;
+        return Ok(());
+    }
     writeln!(writer, "Snapshots (newest first):")?;
-    for stored in storage.recent_history(limit)? {
+    for stored in snapshots {
         let row = stored.snapshot.as_input();
         writeln!(
             writer,
@@ -42,7 +77,7 @@ pub(super) fn write(
         )?;
     }
     writeln!(writer, "Alerts (newest first):")?;
-    for alert in storage.recent_alerts(limit)? {
+    for alert in alerts {
         writeln!(
             writer,
             "{} {} {} kind={} fired={}",

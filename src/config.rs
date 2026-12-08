@@ -8,7 +8,10 @@ use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::domain::{Provider, QuotaSnapshotInput, WindowKind};
+use crate::{
+    domain::{Provider, QuotaSnapshotInput, WindowKind},
+    private_fs,
+};
 
 pub const MIN_CODEX_REFRESH_SECONDS: u64 = 30;
 pub const MAX_CODEX_REFRESH_SECONDS: u64 = 15 * 60;
@@ -220,8 +223,9 @@ impl AppConfig {
             }
             Err(_) => return Err(ConfigFileError::Read(path.to_path_buf())),
         };
-        let config = toml::from_str::<Self>(&source)
-            .map_err(|_| ConfigFileError::Malformed(path.to_path_buf()))?;
+        let config = toml::from_str::<Self>(&source).map_err(|error| {
+            ConfigFileError::Malformed(path.to_path_buf(), describe_toml_error(&source, &error))
+        })?;
         config.validate()?;
         Ok(config)
     }
@@ -232,9 +236,11 @@ impl AppConfig {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            fs::create_dir_all(parent).map_err(|_| ConfigFileError::Write(path.to_path_buf()))?;
+            private_fs::create_private_dir_all(parent)
+                .map_err(|_| ConfigFileError::Write(path.to_path_buf()))?;
         }
-        fs::write(path, encoded).map_err(|_| ConfigFileError::Write(path.to_path_buf()))
+        private_fs::write_private_atomic(path, encoded.as_bytes())
+            .map_err(|_| ConfigFileError::Write(path.to_path_buf()))
     }
 
     pub fn persist_provider_preferences(
@@ -249,6 +255,34 @@ impl AppConfig {
 
     pub fn to_toml(&self) -> Result<String, ConfigFileError> {
         toml::to_string_pretty(self).map_err(|_| ConfigFileError::Serialize)
+    }
+}
+
+/// Locates a parse failure in the user's own settings file. Key-level
+/// problems name the key; every other problem is reported by position only,
+/// so a value pasted into the file by mistake is never echoed.
+fn describe_toml_error(source: &str, error: &toml::de::Error) -> String {
+    let raw = error.message();
+    let message = if ["unknown field", "missing field", "duplicate"]
+        .iter()
+        .any(|prefix| raw.starts_with(prefix))
+    {
+        raw
+    } else {
+        "invalid syntax or value"
+    };
+    match error.span() {
+        Some(span) => {
+            let before = &source[..span.start.min(source.len())];
+            let line = before.matches('\n').count() + 1;
+            let column = before
+                .rsplit('\n')
+                .next()
+                .map_or(0, |tail| tail.chars().count())
+                + 1;
+            format!("line {line}, column {column}: {message}")
+        }
+        None => message.to_owned(),
     }
 }
 
@@ -313,6 +347,11 @@ impl AppPaths {
         self.data_dir.join("usage.sqlite3")
     }
 
+    /// Dedicated, otherwise empty directory the Mistral Vibe app server runs in.
+    pub fn vibe_workdir(&self) -> PathBuf {
+        self.data_dir.join("vibe-workdir")
+    }
+
     pub fn config_path(&self) -> PathBuf {
         self.config_file.clone()
     }
@@ -335,8 +374,8 @@ pub enum ConfigError {
 pub enum ConfigFileError {
     #[error("unable to read dashboard config at {0}")]
     Read(PathBuf),
-    #[error("dashboard config at {0} is malformed or contains unknown settings")]
-    Malformed(PathBuf),
+    #[error("dashboard config at {0} is malformed or contains unknown settings ({1})")]
+    Malformed(PathBuf, String),
     #[error("unable to write dashboard config at {0}")]
     Write(PathBuf),
     #[error("unable to encode dashboard config")]

@@ -19,6 +19,7 @@ const DEFAULT_PHASE_TIMEOUT: Duration = Duration::from_secs(10);
 // observation timestamp is captured before startup/RPC, whose combined timeout
 // is 20 seconds, so values in this window cannot be trusted as monthly resets.
 const RESET_FETCH_TIMESTAMP_TOLERANCE_SECONDS: i64 = 30;
+const MAX_SCOPE_KEY_BYTES: usize = 64;
 
 type ClientFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -163,13 +164,25 @@ struct SdkQuotaClient {
 impl QuotaClient for SdkQuotaClient {
     fn get_quota(&self) -> ClientFuture<'_, Result<QuotaMap, CopilotError>> {
         Box::pin(async move {
-            let result = self
-                .client
-                .rpc()
-                .account()
-                .get_quota()
-                .await
-                .map_err(map_rpc_error)?;
+            let result = match self.client.rpc().account().get_quota().await {
+                Ok(result) => result,
+                Err(error) => {
+                    // A failed quota read is most often a signed-out runtime.
+                    // Ask the runtime's read-only auth status so the user is
+                    // told to sign in; only the boolean is read, and the
+                    // login, host, and status text are discarded.
+                    let signed_out = self
+                        .client
+                        .get_auth_status()
+                        .await
+                        .is_ok_and(|status| !status.is_authenticated);
+                    return Err(if signed_out {
+                        CopilotError::NotAuthenticated
+                    } else {
+                        map_rpc_error(error)
+                    });
+                }
+            };
             Ok(result
                 .quota_snapshots
                 .into_iter()
@@ -288,7 +301,7 @@ fn normalize_quota(
     observed_at: i64,
     source_sequence: Uuid,
 ) -> Option<QuotaSnapshotInput> {
-    if value.entitlement_requests < -1 {
+    if value.entitlement_requests < -1 || !is_valid_scope_key(&scope_key) {
         return None;
     }
 
@@ -333,11 +346,21 @@ fn normalize_quota(
         resets_at,
         observed_at,
         availability,
-        source_version: Some("github-copilot-sdk/1.0.13".into()),
+        source_version: Some("github-copilot-sdk/1.0.35".into()),
         quality,
         source_sequence,
     };
     QuotaSnapshot::new(input.clone()).ok().map(|_| input)
+}
+
+/// Quota category keys are runtime-defined and shown in the terminal, in
+/// history, and in notifications. Only plain ASCII identifiers are accepted so
+/// that no control, bidirectional, or zero-width character can reach them.
+fn is_valid_scope_key(key: &str) -> bool {
+    (1..=MAX_SCOPE_KEY_BYTES).contains(&key.len())
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 fn map_start_error(error: SdkError) -> CopilotError {

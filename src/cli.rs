@@ -38,6 +38,8 @@ use crate::{
 
 #[path = "cli_history.rs"]
 mod history;
+#[path = "cli_status.rs"]
+mod status;
 #[path = "cli_watch.rs"]
 mod watch;
 
@@ -145,7 +147,21 @@ pub enum Command {
     History {
         #[arg(long, default_value_t = 50, value_parser = parse_history_limit)]
         limit: usize,
+        /// Only this provider: codex, claude, copilot, antigravity, or vibe.
+        #[arg(long, value_parser = parse_provider, value_name = "PROVIDER")]
+        provider: Option<Provider>,
+        /// Print one JSON document instead of text.
+        #[arg(long)]
+        json: bool,
     },
+    /// Print the latest windows and provider health once, without polling.
+    Status {
+        /// Print one JSON document instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check the local setup: paths, settings, provider programs, and health.
+    Doctor,
     /// Inspect or explicitly persist local dashboard settings.
     Config {
         #[command(subcommand)]
@@ -159,6 +175,10 @@ pub enum ConfigCommand {
     Show,
     /// Save the effective settings to the local config file.
     Save,
+    /// Print the config file and data directory locations in use.
+    Path,
+    /// Replace the config file with default settings, keeping a backup.
+    Reset,
 }
 
 #[derive(Debug, Subcommand)]
@@ -211,6 +231,8 @@ pub enum WatchCommand {
     },
     /// Continuously poll GitHub Copilot account quota at the configured bounded interval.
     Copilot,
+    /// Continuously poll the Mistral Vibe subscription budget at the configured bounded interval.
+    Vibe,
 }
 
 trait CopilotProbe {
@@ -321,6 +343,20 @@ pub fn run(cli: Cli) -> Result<(), CliError> {
         };
     }
     let paths = AppPaths::resolve_with_config(cli.data_dir.as_deref(), cli.config_file.as_deref())?;
+    // These two must work when the config file itself is unreadable, because
+    // they are how a rejected file is located and recovered.
+    match &cli.command {
+        Some(Command::Config {
+            action: ConfigCommand::Path,
+        }) => return write_config_paths(&paths, io::stdout().lock()),
+        Some(Command::Config {
+            action: ConfigCommand::Reset,
+        }) => return reset_config(&paths.config_path(), io::stdout().lock()),
+        Some(Command::Doctor) => {
+            return status::write_doctor(&cli, &paths, io::stdout().lock(), now_millis()?);
+        }
+        _ => {}
+    }
     let persisted = AppConfig::load(&paths.config_path())?;
     let config = merged_config(persisted, &cli)?;
     let codex_executable = cli.codex_executable.clone();
@@ -339,6 +375,7 @@ pub fn run(cli: Cli) -> Result<(), CliError> {
                 codex_executable,
                 copilot_runtime,
                 vibe_app_server,
+                paths.vibe_workdir(),
                 PollToggles {
                     codex: !no_codex_poll,
                     copilot: !no_copilot_poll,
@@ -415,7 +452,7 @@ pub fn run(cli: Cli) -> Result<(), CliError> {
         } => {
             let storage = Storage::open(paths.database_path())?;
             let now = now_millis()?;
-            let probe = VibeAccountAdapter::new(vibe_app_server);
+            let probe = VibeAccountAdapter::new(vibe_app_server, paths.vibe_workdir());
             let bell = io::stdout().is_terminal();
             refresh_vibe(&storage, &probe, io::stdout().lock(), now, &config, bell)?;
             Ok(())
@@ -430,11 +467,34 @@ pub fn run(cli: Cli) -> Result<(), CliError> {
         Command::Watch {
             provider: WatchCommand::Copilot,
         } => watch::run_copilot(storage_at(&paths)?, copilot_runtime, config),
-        Command::History { limit } => {
+        Command::Watch {
+            provider: WatchCommand::Vibe,
+        } => watch::run_vibe(
+            storage_at(&paths)?,
+            VibeAccountAdapter::new(vibe_app_server, paths.vibe_workdir()),
+            config,
+        ),
+        Command::History {
+            limit,
+            provider,
+            json,
+        } => {
             let storage = Storage::open(paths.database_path())?;
             let reference_millis = now_millis()?;
-            history::write(&storage, io::stdout().lock(), limit, reference_millis)
+            history::write_filtered(
+                &storage,
+                io::stdout().lock(),
+                limit,
+                reference_millis,
+                provider,
+                json,
+            )
         }
+        Command::Status { json } => {
+            let storage = Storage::open(paths.database_path())?;
+            status::write_status(&storage, &config, io::stdout().lock(), now_millis()?, json)
+        }
+        Command::Doctor => unreachable!("doctor returns before configuration is loaded"),
         Command::Config {
             action: ConfigCommand::Show,
         } => {
@@ -453,19 +513,63 @@ pub fn run(cli: Cli) -> Result<(), CliError> {
             )?;
             Ok(())
         }
+        Command::Config {
+            action: ConfigCommand::Path | ConfigCommand::Reset,
+        } => unreachable!("path and reset return before configuration is loaded"),
     }
+}
+
+fn write_config_paths(paths: &AppPaths, mut writer: impl Write) -> Result<(), CliError> {
+    writeln!(writer, "config file: {}", paths.config_path().display())?;
+    writeln!(writer, "data directory: {}", paths.data_dir.display())?;
+    writeln!(writer, "database: {}", paths.database_path().display())?;
+    Ok(())
+}
+
+/// Writes default settings. An existing file, valid or not, is first moved
+/// aside to a `.bak` sibling so nothing the user wrote is lost.
+fn reset_config(path: &Path, mut writer: impl Write) -> Result<(), CliError> {
+    if path.exists() {
+        let mut backup = path.as_os_str().to_owned();
+        backup.push(".bak");
+        let backup = PathBuf::from(backup);
+        std::fs::rename(path, &backup).map_err(|_| ConfigFileError::Write(path.to_path_buf()))?;
+        writeln!(writer, "Previous settings kept at {}", backup.display())?;
+    }
+    AppConfig::default().save(path)?;
+    writeln!(
+        writer,
+        "Wrote default dashboard settings to {}",
+        path.display()
+    )?;
+    Ok(())
 }
 
 fn relay_context(cli: &Cli) -> Option<(Storage, AppConfig)> {
     let paths =
         AppPaths::resolve_with_config(cli.data_dir.as_deref(), cli.config_file.as_deref()).ok()?;
-    let persisted = AppConfig::load(&paths.config_path()).ok()?;
-    let config = merged_config(persisted, cli).ok()?;
     let storage =
         Storage::open_with_busy_timeout(paths.database_path(), Duration::from_millis(500)).ok()?;
+    let config = AppConfig::load(&paths.config_path())
+        .ok()
+        .and_then(|persisted| merged_config(persisted, cli).ok());
+    let Some(config) = config else {
+        // The relay itself must stay silent, so a rejected settings file is
+        // surfaced through provider health instead of being dropped.
+        if let Some(Command::Relay { provider }) = &cli.command {
+            let provider = match provider {
+                RelayCommand::Claude { .. } => Provider::Claude,
+                RelayCommand::Antigravity { .. } => Provider::GoogleAntigravity,
+            };
+            let now = now_millis().unwrap_or(0);
+            let _ = storage.record_provider_failure(provider, now, "config");
+        }
+        return None;
+    };
     Some((storage, config))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_dashboard(
     storage: Storage,
     config: AppConfig,
@@ -473,6 +577,7 @@ fn run_dashboard(
     executable: PathBuf,
     copilot_runtime: Option<PathBuf>,
     vibe_app_server: Option<PathBuf>,
+    vibe_workdir: PathBuf,
     toggles: PollToggles,
 ) -> Result<(), CliError> {
     let poller = DashboardPoller::start(
@@ -480,10 +585,12 @@ fn run_dashboard(
         executable,
         copilot_runtime,
         vibe_app_server,
+        vibe_workdir,
         config.clone(),
         toggles,
     )?;
-    let dashboard_result = tui::run(storage, config, config_path, toggles);
+    let refresh = poller.refresh_handle();
+    let dashboard_result = tui::run(storage, config, config_path, toggles, &|| refresh.request());
     let poll_result = poller.stop_and_join();
     dashboard_result?;
     poll_result?;
@@ -535,6 +642,19 @@ fn merged_config(mut config: AppConfig, cli: &Cli) -> Result<AppConfig, CliError
     Ok(config)
 }
 
+fn parse_provider(value: &str) -> Result<Provider, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "codex" => Ok(Provider::Codex),
+        "claude" => Ok(Provider::Claude),
+        "copilot" | "github_copilot" | "github-copilot" => Ok(Provider::GitHubCopilot),
+        "antigravity" | "google_antigravity" | "google-antigravity" => {
+            Ok(Provider::GoogleAntigravity)
+        }
+        "vibe" | "mistral_vibe" | "mistral-vibe" => Ok(Provider::MistralVibe),
+        _ => Err("expected codex, claude, copilot, antigravity, or vibe".to_owned()),
+    }
+}
+
 fn parse_history_limit(value: &str) -> Result<usize, String> {
     let limit = value
         .parse::<usize>()
@@ -567,15 +687,33 @@ fn ingest_claude<R: Read, W: Write>(
     mut writer: W,
     observed_at: i64,
 ) -> Result<Vec<QuotaSnapshot>, CliError> {
+    // Health is recorded like the other push providers so a broken status
+    // line is distinguishable from an idle Claude session in the dashboard.
+    let _ = storage.record_provider_attempt(Provider::Claude, observed_at);
+    let fail = |class: &'static str| {
+        let _ = storage.record_provider_failure(Provider::Claude, observed_at, class);
+    };
     let mut input = Vec::new();
     reader
         .take((CLAUDE_MAX_STATUS_INPUT_BYTES + 1) as u64)
-        .read_to_end(&mut input)?;
-    let observation = parse_claude_status_line(&input, observed_at)?;
+        .read_to_end(&mut input)
+        .inspect_err(|_| fail("parse"))?;
+    let observation = parse_claude_status_line(&input, observed_at)
+        .inspect_err(|error| fail(claude_error_class(*error)))?;
     let batch = normalize_rows(observation.snapshots);
-    storage.insert_snapshots(&batch.accepted)?;
+    storage
+        .insert_snapshots(&batch.accepted)
+        .inspect_err(|_| fail("storage"))?;
+    let _ = storage.record_provider_success(Provider::Claude, observed_at);
     writeln!(writer, "{}", concise_summary("Claude", &batch.accepted))?;
     Ok(batch.accepted)
+}
+
+fn claude_error_class(error: ClaudeParseError) -> &'static str {
+    match error {
+        ClaudeParseError::Oversized => "oversize",
+        ClaudeParseError::InvalidDocument => "parse",
+    }
 }
 
 fn ingest_relayed_claude(
@@ -583,13 +721,26 @@ fn ingest_relayed_claude(
     captured: CapturedInput<'_>,
     observed_at: i64,
 ) -> Result<(), ()> {
-    let (storage, config, input) = match (context, captured) {
-        (Some((storage, config)), CapturedInput::Complete(input)) => (storage, config, input),
-        (None, _) | (_, CapturedInput::Overflow) => return Ok(()),
+    let Some((storage, config)) = context else {
+        return Ok(());
     };
-    let observation = parse_claude_status_line(input, observed_at).map_err(|_| ())?;
+    let _ = storage.record_provider_attempt(Provider::Claude, observed_at);
+    let fail = |class: &'static str| {
+        let _ = storage.record_provider_failure(Provider::Claude, observed_at, class);
+    };
+    let input = match captured {
+        CapturedInput::Complete(input) => input,
+        CapturedInput::Overflow => {
+            fail("oversize");
+            return Ok(());
+        }
+    };
+    let observation = parse_claude_status_line(input, observed_at)
+        .map_err(|error| fail(claude_error_class(error)))?;
     let batch = normalize_rows(observation.snapshots);
-    storage.insert_snapshots(&batch.accepted).map_err(|_| ())?;
+    storage
+        .insert_snapshots(&batch.accepted)
+        .map_err(|_| fail("storage"))?;
     finish_observation(
         storage,
         &batch.accepted,
@@ -598,7 +749,9 @@ fn ingest_relayed_claude(
         io::sink(),
         false,
     )
-    .map_err(|_| ())
+    .map_err(|_| fail("storage"))?;
+    let _ = storage.record_provider_success(Provider::Claude, observed_at);
+    Ok(())
 }
 
 fn ingest_antigravity<R: Read, W: Write>(

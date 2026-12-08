@@ -11,11 +11,13 @@ use std::{
 
 use super::{
     CliError, CopilotProbe, copilot_refresh_error, finish_observation, now_millis, refresh_codex,
-    refresh_copilot,
+    refresh_copilot, refresh_vibe,
 };
 use crate::{
     config::AppConfig,
-    providers::{codex::CodexAdapter, github_copilot::CopilotAdapter},
+    providers::{
+        codex::CodexAdapter, github_copilot::CopilotAdapter, vibe_account::VibeAccountAdapter,
+    },
     storage::Storage,
 };
 
@@ -104,6 +106,33 @@ where
         wait(running, Duration::from_secs(config.copilot_refresh_seconds));
     }
     writeln!(output, "GitHub Copilot watch stopped.")?;
+    Ok(())
+}
+
+pub(super) fn run_vibe(
+    storage: Storage,
+    probe: VibeAccountAdapter,
+    config: AppConfig,
+) -> Result<(), CliError> {
+    let running = Arc::new(AtomicBool::new(true));
+    let signal = running.clone();
+    ctrlc::set_handler(move || signal.store(false, Ordering::SeqCst))?;
+    let bell = io::stdout().is_terminal();
+    let mut output = io::stdout().lock();
+    writeln!(
+        output,
+        "Watching Mistral Vibe every {} seconds; press Ctrl+C to stop.",
+        config.vibe_refresh_seconds
+    )?;
+    while running.load(Ordering::SeqCst) {
+        let observed_at = now_millis()?;
+        if let Err(error) = refresh_vibe(&storage, &probe, &mut output, observed_at, &config, bell)
+        {
+            writeln!(output, "{error}")?;
+        }
+        wait_for_interval(&running, Duration::from_secs(config.vibe_refresh_seconds));
+    }
+    writeln!(output, "Mistral Vibe watch stopped.")?;
     Ok(())
 }
 

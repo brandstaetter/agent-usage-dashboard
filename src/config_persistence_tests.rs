@@ -62,7 +62,7 @@ fn config_persistence_rejects_malformed_unknown_and_invalid_values() {
     fs::write(&malformed, "codex_refresh_seconds = [").unwrap();
     assert!(matches!(
         AppConfig::load(&malformed),
-        Err(ConfigFileError::Malformed(_))
+        Err(ConfigFileError::Malformed(..))
     ));
 
     let unknown = temp.path().join("unknown.toml");
@@ -70,7 +70,7 @@ fn config_persistence_rejects_malformed_unknown_and_invalid_values() {
     source.push_str("provider_token = 'secret'\n");
     fs::write(&unknown, source).unwrap();
     let error = AppConfig::load(&unknown).unwrap_err();
-    assert!(matches!(&error, ConfigFileError::Malformed(_)));
+    assert!(matches!(&error, ConfigFileError::Malformed(..)));
     assert!(!error.to_string().contains("secret"));
 
     let invalid = AppConfig {

@@ -80,7 +80,11 @@ fn parses_watch_history_and_validated_alert_settings() {
     let history = Cli::try_parse_from(["usage", "history", "--limit", "25"]).unwrap();
     assert!(matches!(
         history.command,
-        Some(Command::History { limit: 25 })
+        Some(Command::History {
+            limit: 25,
+            provider: None,
+            json: false
+        })
     ));
     assert!(Cli::try_parse_from(["usage", "history", "--limit", "0"]).is_err());
 
@@ -621,7 +625,16 @@ fn invalid_relay_override_disables_ingestion_without_changing_child_authority() 
     assert_eq!(outcome.exit_code, 23);
     assert_eq!(stdout, ANTIGRAVITY_FIXTURE);
     assert_eq!(stderr, b"cli-relay-stderr");
-    assert!(!temp.path().join("usage.sqlite3").exists());
+    // Rejected settings disable ingestion but are surfaced as provider
+    // health, so the dashboard can explain why no rows arrive.
+    let storage = Storage::open(temp.path().join("usage.sqlite3")).unwrap();
+    assert!(storage.latest_snapshots().unwrap().is_empty());
+    let state = storage
+        .provider_state(Provider::GoogleAntigravity)
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.last_error_class.as_deref(), Some("config"));
+    assert_eq!(state.consecutive_failures, 1);
 }
 
 #[test]
@@ -648,7 +661,16 @@ fn invalid_persisted_relay_config_disables_only_local_ingestion() {
     assert_eq!(outcome.exit_code, 0);
     assert_eq!(stdout, ANTIGRAVITY_FIXTURE);
     assert_eq!(stderr, b"cli-relay-stderr");
-    assert!(!temp.path().join("usage.sqlite3").exists());
+    // Rejected settings disable ingestion but are surfaced as provider
+    // health, so the dashboard can explain why no rows arrive.
+    let storage = Storage::open(temp.path().join("usage.sqlite3")).unwrap();
+    assert!(storage.latest_snapshots().unwrap().is_empty());
+    let state = storage
+        .provider_state(Provider::GoogleAntigravity)
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.last_error_class.as_deref(), Some("config"));
+    assert_eq!(state.consecutive_failures, 1);
 }
 
 #[test]
@@ -1363,4 +1385,250 @@ fn codex_subcommands_defer_to_the_global_executable_unless_overridden() {
         };
         assert_eq!(specific, None);
     }
+}
+
+#[test]
+fn malformed_config_names_the_position_and_key_without_echoing_values() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("config.toml");
+    let mut source = AppConfig::default().to_toml().unwrap();
+    source.insert_str(0, "provider_token = 'secret'\n");
+    fs::write(&path, &source).unwrap();
+    let error = AppConfig::load(&path).unwrap_err().to_string();
+    assert!(error.contains("line 1, column 1"), "{error}");
+    assert!(error.contains("unknown field `provider_token`"), "{error}");
+    assert!(!error.contains("secret"));
+
+    fs::write(&path, "codex_refresh_seconds = 'hunter2'\n").unwrap();
+    let error = AppConfig::load(&path).unwrap_err().to_string();
+    assert!(error.contains("line 1"), "{error}");
+    assert!(error.contains("invalid syntax or value"), "{error}");
+    assert!(!error.contains("hunter2"));
+}
+
+#[test]
+fn config_path_and_reset_work_while_the_config_file_is_malformed() {
+    let temp = tempdir().unwrap();
+    let config_path = temp.path().join("config.toml");
+    fs::write(&config_path, "not = [valid").unwrap();
+    let paths = AppPaths::resolve_with_config(Some(temp.path()), Some(&config_path)).unwrap();
+
+    let mut output = Vec::new();
+    write_config_paths(&paths, &mut output).unwrap();
+    let output = String::from_utf8(output).unwrap();
+    assert!(output.contains(&format!("config file: {}", config_path.display())));
+    assert!(output.contains("usage.sqlite3"));
+
+    let mut output = Vec::new();
+    reset_config(&config_path, &mut output).unwrap();
+    assert_eq!(AppConfig::load(&config_path).unwrap(), AppConfig::default());
+    let backup = temp.path().join("config.toml.bak");
+    assert_eq!(fs::read_to_string(backup).unwrap(), "not = [valid");
+
+    // With no existing file, reset simply writes defaults.
+    let fresh = temp.path().join("fresh.toml");
+    reset_config(&fresh, Vec::new()).unwrap();
+    assert_eq!(AppConfig::load(&fresh).unwrap(), AppConfig::default());
+    assert!(!temp.path().join("fresh.toml.bak").exists());
+}
+
+#[test]
+fn claude_ingestion_records_health_for_success_and_each_failure_class() {
+    let temp = tempdir().unwrap();
+    let storage = Storage::open(temp.path().join("usage.sqlite3")).unwrap();
+    let state = |storage: &Storage| storage.provider_state(Provider::Claude).unwrap().unwrap();
+
+    assert!(
+        ingest_claude(
+            &storage,
+            b"not json".as_slice(),
+            Vec::new(),
+            1_700_000_001_000
+        )
+        .is_err()
+    );
+    assert_eq!(state(&storage).last_error_class.as_deref(), Some("parse"));
+    assert_eq!(state(&storage).consecutive_failures, 1);
+
+    let oversized = vec![b' '; CLAUDE_MAX_STATUS_INPUT_BYTES + 1];
+    assert!(
+        ingest_claude(
+            &storage,
+            oversized.as_slice(),
+            Vec::new(),
+            1_700_000_002_000
+        )
+        .is_err()
+    );
+    assert_eq!(
+        state(&storage).last_error_class.as_deref(),
+        Some("oversize")
+    );
+    assert_eq!(state(&storage).consecutive_failures, 2);
+
+    ingest_claude(&storage, b"{}".as_slice(), Vec::new(), 1_700_000_003_000).unwrap();
+    assert_eq!(state(&storage).consecutive_failures, 0);
+    assert_eq!(state(&storage).last_success_at, Some(1_700_000_003_000));
+    assert_eq!(state(&storage).last_error_class, None);
+
+    let config = AppConfig::default();
+    assert!(
+        ingest_relayed_claude(
+            Some((&storage, &config)),
+            CapturedInput::Complete(b"[]"),
+            1_700_000_004_000
+        )
+        .is_err()
+    );
+    assert_eq!(state(&storage).last_error_class.as_deref(), Some("parse"));
+    ingest_relayed_claude(
+        Some((&storage, &config)),
+        CapturedInput::Overflow,
+        1_700_000_005_000,
+    )
+    .unwrap();
+    assert_eq!(
+        state(&storage).last_error_class.as_deref(),
+        Some("oversize")
+    );
+    ingest_relayed_claude(
+        Some((&storage, &config)),
+        CapturedInput::Complete(b"{}"),
+        1_700_000_006_000,
+    )
+    .unwrap();
+    assert_eq!(state(&storage).last_success_at, Some(1_700_000_006_000));
+}
+
+fn status_fixture() -> (tempfile::TempDir, Storage, i64) {
+    let directory = tempdir().unwrap();
+    let storage = Storage::open(directory.path().join("usage.sqlite3")).unwrap();
+    let now = 1_700_000_000_000;
+    let input = format!(
+        r#"{{"rate_limits":{{"five_hour":{{"used_percentage":42,"resets_at":{}}}}}}}"#,
+        now / 1_000 + 3_600
+    );
+    ingest_claude(&storage, input.as_bytes(), Vec::new(), now).unwrap();
+    storage
+        .record_provider_failure(Provider::Codex, now, "spawn")
+        .unwrap();
+    (directory, storage, now)
+}
+
+#[test]
+fn status_reports_windows_and_health_as_text_and_json() {
+    let (_directory, storage, now) = status_fixture();
+    let config = AppConfig::default();
+    let mut text = Vec::new();
+    status::write_status(&storage, &config, &mut text, now, false).unwrap();
+    let text = String::from_utf8(text).unwrap();
+    assert!(text.contains("42.0% used, 58.0% left"));
+    assert!(text.contains("spawn x1"));
+    assert!(text.contains("check PATH"));
+
+    let mut json = Vec::new();
+    status::write_status(&storage, &config, &mut json, now, true).unwrap();
+    let document: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    let providers = document["providers"].as_array().unwrap();
+    assert_eq!(providers.len(), 5);
+    let claude = providers
+        .iter()
+        .find(|entry| entry["provider"] == "claude")
+        .unwrap();
+    assert_eq!(claude["windows"][0]["used_percent"], 42.0);
+    assert_eq!(claude["windows"][0]["stale"], false);
+    let codex = providers
+        .iter()
+        .find(|entry| entry["provider"] == "codex")
+        .unwrap();
+    assert_eq!(codex["health"]["last_error_class"], "spawn");
+}
+
+#[test]
+fn history_filters_by_provider_and_emits_json() {
+    let (_directory, storage, now) = status_fixture();
+    let mut codex_only = Vec::new();
+    history::write_filtered(
+        &storage,
+        &mut codex_only,
+        10,
+        now,
+        Some(Provider::Codex),
+        true,
+    )
+    .unwrap();
+    let document: serde_json::Value = serde_json::from_slice(&codex_only).unwrap();
+    assert!(document["snapshots"].as_array().unwrap().is_empty());
+
+    let mut claude_only = Vec::new();
+    history::write_filtered(
+        &storage,
+        &mut claude_only,
+        10,
+        now,
+        Some(Provider::Claude),
+        true,
+    )
+    .unwrap();
+    let document: serde_json::Value = serde_json::from_slice(&claude_only).unwrap();
+    assert_eq!(document["snapshots"][0]["provider"], "claude");
+}
+
+#[test]
+fn new_commands_parse() {
+    let cli = Cli::try_parse_from([
+        "agent-usage-dashboard",
+        "history",
+        "--provider",
+        "copilot",
+        "--json",
+    ])
+    .unwrap();
+    assert!(matches!(
+        cli.command,
+        Some(Command::History {
+            limit: 50,
+            provider: Some(Provider::GitHubCopilot),
+            json: true
+        })
+    ));
+    assert!(
+        Cli::try_parse_from(["agent-usage-dashboard", "history", "--provider", "nope"]).is_err()
+    );
+    for arguments in [
+        vec!["agent-usage-dashboard", "status", "--json"],
+        vec!["agent-usage-dashboard", "doctor"],
+        vec!["agent-usage-dashboard", "watch", "vibe"],
+    ] {
+        assert!(Cli::try_parse_from(arguments).is_ok());
+    }
+}
+
+#[test]
+fn doctor_reports_without_creating_files() {
+    let directory = tempdir().unwrap();
+    let data = directory.path().join("data");
+    let config_file = directory.path().join("config").join("config.toml");
+    let cli = Cli::try_parse_from([
+        "agent-usage-dashboard",
+        "--data-dir",
+        data.to_str().unwrap(),
+        "--config-file",
+        config_file.to_str().unwrap(),
+        "--codex-executable",
+        "/nonexistent/codex",
+        "doctor",
+    ])
+    .unwrap();
+    let paths =
+        AppPaths::resolve_with_config(cli.data_dir.as_deref(), cli.config_file.as_deref()).unwrap();
+    let mut output = Vec::new();
+    status::write_doctor(&cli, &paths, &mut output, 1_700_000_000_000).unwrap();
+    let output = String::from_utf8(output).unwrap();
+    assert!(output.contains("not created; defaults in use"));
+    assert!(output.contains("not created yet"));
+    assert!(output.contains("/nonexistent/codex does not exist"));
+    assert!(output.contains("verify: agent-usage-dashboard refresh codex"));
+    assert!(!data.exists());
+    assert!(!config_file.parent().unwrap().exists());
 }
